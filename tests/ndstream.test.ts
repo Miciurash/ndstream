@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
+import { from, map, Subject, take, toArray, firstValueFrom } from "rxjs";
+
 import { NdStream, ShapeError, UnboundedError } from "../src/index";
 
 /** Deterministic pseudo-random values in [-1, 1). */
@@ -189,5 +191,185 @@ describe("stream axis", () => {
     const frames: number[] = [];
     for await (const frame of x.map((v) => v * 10)) frames.push(frame[0]!);
     expect(frames).toEqual([10, 20, 30, 40, 50, 60]);
+  });
+});
+
+describe("arrays of streams", () => {
+  const ticker = (values: number[], everyMs: number) =>
+    async function* () {
+      for (const v of values) {
+        await new Promise((r) => setTimeout(r, everyMs));
+        yield [v];
+      }
+    };
+
+  test("stack joins streams along a new axis and unstack splits them again", async () => {
+    const a = NdStream.fromArray([1, 2, 3, 4, 5, 6], [2]);
+    const b = NdStream.from(() => [[10, 20], [30, 40], [50, 60]], [2]);
+    const both = NdStream.stack([a, b]);
+    expect(both.toString()).toBe("NdStream(3, 2, 2)");
+    const joined = await both.toArray();
+    expect(joined.shape).toEqual([3, 2, 2]);
+    expect([...joined.data]).toEqual([1, 2, 10, 20, 3, 4, 30, 40, 5, 6, 50, 60]);
+
+    const [first, second] = both.unstack();
+    expect([...(await first!.toArray()).data]).toEqual([1, 2, 3, 4, 5, 6]);
+    expect([...(await second!.toArray()).data]).toEqual([10, 20, 30, 40, 50, 60]);
+
+    // The same lifted code works on the stream of arrays and the array of streams.
+    const viaStack = await both.sum(1).toArray();
+    const viaStreams = await a.add(b).toArray();
+    expect(viaStack).toEqual(viaStreams);
+
+    const columns = NdStream.fromArray([1, 2, 3, 4, 5, 6], [3]).unstack(1);
+    expect(columns.length).toBe(3);
+    expect([...(await columns[2]!.toArray()).data]).toEqual([3, 6]);
+  });
+
+  test("stack checks shapes when it is built", () => {
+    const a: NdStream = NdStream.spec([2]);
+    const b: NdStream = NdStream.spec([3]);
+    expect(() => NdStream.stack([a, b])).toThrow(ShapeError);
+    expect(() => NdStream.stack([])).toThrow(ShapeError);
+    const short: NdStream = NdStream.fromArray([1, 2], []);
+    const long: NdStream = NdStream.fromArray([1, 2, 3], []);
+    expect(() => NdStream.stack([short, long])).toThrow("different lengths");
+    expect(() => (a as NdStream).unstack(2 as number)).toThrow(ShapeError);
+  });
+
+  test("latest emits whenever any input ticks, holding the others", async () => {
+    const fast = NdStream.from(ticker([1, 2, 3, 4], 20), []); // ticks at 20, 40, 60, 80 ms
+    const slow = NdStream.from(ticker([100, 200], 50), []); // ticks at 50, 100 ms
+    const seen: number[][] = [];
+    for await (const frame of NdStream.latest([fast, slow])) seen.push([...frame]);
+    // Nothing until both have ticked; then one frame per tick of either.
+    expect(seen[0]).toEqual([2, 100]);
+    expect(seen.at(-1)).toEqual([4, 200]);
+    expect(seen.length).toBe(4);
+    expect(NdStream.latest([fast, slow]).shape).toEqual([Infinity, 2]);
+  });
+
+  test("share lets several consumers read one single-pass source", async () => {
+    let subscriptions = 0;
+    async function* source() {
+      subscriptions++;
+      for (let i = 1; i <= 4; i++) {
+        await new Promise((r) => setTimeout(r, 2));
+        yield [i, i * 10];
+      }
+    }
+    const shared = NdStream.from(source(), [2]).share();
+    const [left, right] = shared.unstack();
+    const [l, r] = await Promise.all([left!.take(4).toArray(), right!.take(4).toArray()]);
+    expect([...l.data]).toEqual([1, 2, 3, 4]);
+    expect([...r.data]).toEqual([10, 20, 30, 40]);
+    expect(subscriptions).toBe(1);
+  });
+});
+
+describe("reactive bridges", () => {
+  /** A minimal hot subject with the RxJS observer contract. */
+  function subject() {
+    const observers = new Set<{ next?(v: number[]): void; complete?(): void }>();
+    return {
+      subscribers: () => observers.size,
+      next: (v: number[]) => observers.forEach((o) => o.next?.(v)),
+      complete: () => observers.forEach((o) => o.complete?.()),
+      subscribe(o: { next?(v: number[]): void; complete?(): void }) {
+        observers.add(o);
+        return { unsubscribe: () => void observers.delete(o) };
+      },
+    };
+  }
+
+  test("fromObservable turns pushed values into a stream and unsubscribes", async () => {
+    const clicks = subject();
+    const doubled = NdStream.fromObservable(clicks, [2]).mul(2).take(2).toArray();
+    await Promise.resolve();
+    expect(clicks.subscribers()).toBe(1);
+    clicks.next([1, 2]);
+    clicks.next([3, 4]);
+    clicks.next([5, 6]);
+    expect([...(await doubled).data]).toEqual([2, 4, 6, 8]);
+    expect(clicks.subscribers()).toBe(0);
+  });
+
+  test("fromObservable ends when the source completes", async () => {
+    const feed = subject();
+    const all = NdStream.fromObservable(feed, [1]).take(10).toArray();
+    await Promise.resolve();
+    feed.next([7]);
+    feed.complete();
+    expect((await all).shape).toEqual([1, 1]);
+  });
+
+  test("toObservable pushes frames, completes, and is recognised by RxJS", async () => {
+    const observable = NdStream.fromArray([1, 2, 3], []).map((x) => x + 1).toObservable();
+    const seen: number[] = [];
+    await new Promise<void>((resolve) => {
+      observable.subscribe({ next: (f) => seen.push(f[0]!), complete: resolve });
+    });
+    expect(seen).toEqual([2, 3, 4]);
+    const key = (Symbol as unknown as { observable?: symbol }).observable ?? "@@observable";
+    const interop = (observable as unknown as Record<PropertyKey, () => unknown>)[key]!;
+    expect(interop()).toBe(observable);
+  });
+
+  test("toStore holds the latest frame and runs only while someone listens", async () => {
+    let running = 0;
+    async function* source() {
+      running++;
+      try {
+        for (let i = 1; ; i++) {
+          await new Promise((r) => setTimeout(r, 2));
+          yield [i];
+        }
+      } finally {
+        running--;
+      }
+    }
+    const store = NdStream.from(() => source(), [1]).toStore([0]);
+    expect([...store.get()!]).toEqual([0]);
+    expect(running).toBe(0);
+
+    const values: number[] = [];
+    const stop = await new Promise<() => void>((resolve) => {
+      const unsubscribe = store.subscribe((v) => {
+        values.push(v![0]!);
+        if (values.length === 4) resolve(() => unsubscribe());
+      });
+    });
+    stop();
+    expect(values).toEqual([0, 1, 2, 3]);
+    expect([...store.get()!]).toEqual([3]);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(running).toBe(0);
+  });
+});
+
+describe("RxJS", () => {
+  test("an RxJS Subject feeds a stream", async () => {
+    const readings = new Subject<number[]>();
+    const total = NdStream.fromObservable(readings, [3]).sum(1).take(2).toArray();
+    await Promise.resolve();
+    readings.next([1, 2, 3]);
+    readings.next([10, 20, 30]);
+    expect([...(await total).data]).toEqual([6, 60]);
+    expect(readings.observed).toBe(false);
+  });
+
+  test("a stream becomes an RxJS Observable", async () => {
+    const stream = NdStream.fromArray([1, 2, 3, 4, 5, 6], [2]).mul(10);
+    const rows = await firstValueFrom(
+      from(stream).pipe(
+        map((frame) => [...frame]),
+        take(2),
+        toArray(),
+      ),
+    );
+    expect(rows).toEqual([
+      [10, 20],
+      [30, 40],
+    ]);
   });
 });

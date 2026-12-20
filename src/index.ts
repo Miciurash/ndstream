@@ -34,6 +34,31 @@ export type Frames = Iterable<Frame> | AsyncIterable<Frame>;
 /** Frames, or a function that returns a fresh run of frames each time. */
 export type Source = Frames | (() => Frames);
 
+/** The observer shape shared by RxJS and the TC39 Observable proposal. */
+export interface Observer<T> {
+  next?(value: T): void;
+  error?(error: unknown): void;
+  complete?(): void;
+}
+
+/** Anything that can be subscribed to: an RxJS Observable, a Subject, ... */
+export interface Subscribable<T> {
+  subscribe(observer: Observer<T>): { unsubscribe(): void } | (() => void) | void;
+}
+
+/** What `toObservable` returns. */
+export interface ObservableLike<T> {
+  subscribe(observer: Observer<T>): { unsubscribe(): void };
+}
+
+/** A value that changes over time, in the shape Svelte calls a store. */
+export interface Store<T> {
+  /** The most recent value. */
+  get(): T;
+  /** Calls `listener` now and on every change; returns a function that stops it. */
+  subscribe(listener: (value: T) => void): () => void;
+}
+
 // ----------------------------------------------------------- type-level shapes
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
@@ -84,6 +109,9 @@ export type Lifted<C extends Shape, R extends number, O extends Shape> = number[
       : DropLast<C, R> extends infer F extends number[]
         ? [...F, ...Mutable<O>]
         : never;
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+type CellOf<S> = S extends NdStream<infer C> ? C : never;
 
 type RemoveAt<S extends Shape, I extends number, Acc extends number[] = []> =
   S extends readonly [infer H extends number, ...infer R extends number[]]
@@ -209,6 +237,91 @@ function tee(src: ChunkIter, n: number): ChunkIter[] {
   }));
 }
 
+interface Piece {
+  chunk: Chunk;
+  offset: number;
+}
+
+/** Pull from several iterators and hand out pieces cut to a common length. */
+async function* aligned(its: ChunkIter[]): AsyncGenerator<{ frames: number; pieces: Piece[] }> {
+  const bufs: (Piece | undefined)[] = its.map(() => undefined);
+  try {
+    for (;;) {
+      for (let i = 0; i < its.length; i++) {
+        if (bufs[i]) continue;
+        const r = await its[i]!.next();
+        if (r.done) return;
+        bufs[i] = { chunk: r.value, offset: 0 };
+      }
+      const pieces = bufs.map((b) => ({ ...b! }));
+      const frames = Math.min(...pieces.map((p) => p.chunk.frames - p.offset));
+      yield { frames, pieces };
+      bufs.forEach((b, i) => {
+        if ((b!.offset += frames) === b!.chunk.frames) bufs[i] = undefined;
+      });
+    }
+  } finally {
+    for (const it of its) await it.return?.();
+  }
+}
+
+/** Turn a push source into pull: each iteration subscribes, buffering what arrives. */
+function observe(source: Subscribable<Frame>): AsyncIterable<Frame> {
+  return {
+    [Symbol.asyncIterator]() {
+      const queue: Frame[] = [];
+      let finished = false;
+      let failure: { error: unknown } | undefined;
+      let wake: (() => void) | undefined;
+      const notify = (): void => {
+        wake?.();
+        wake = undefined;
+      };
+      const subscription = source.subscribe({
+        next(value) {
+          queue.push(value);
+          notify();
+        },
+        error(error) {
+          failure = { error };
+          notify();
+        },
+        complete() {
+          finished = true;
+          notify();
+        },
+      });
+      return {
+        async next(): Promise<IteratorResult<Frame>> {
+          for (;;) {
+            if (queue.length) return { done: false, value: queue.shift()! };
+            if (failure) throw failure.error;
+            if (finished) return { done: true, value: undefined };
+            await new Promise<void>((resolve) => (wake = resolve));
+          }
+        },
+        async return(): Promise<IteratorResult<Frame>> {
+          if (typeof subscription === "function") subscription();
+          else subscription?.unsubscribe();
+          return { done: true, value: undefined };
+        },
+      };
+    },
+  };
+}
+
+function sameCells(what: string, streams: readonly AnyStream[]): void {
+  if (streams.length === 0) throw new ShapeError(`${what} needs at least one stream`);
+  const first = streams[0]!.cell;
+  for (const s of streams) {
+    if (s.cell.length !== first.length || s.cell.some((d: number, i: number) => d !== first[i])) {
+      throw new ShapeError(
+        `${what}: cell shapes [${first.join(", ")}] and [${s.cell.join(", ")}] differ`,
+      );
+    }
+  }
+}
+
 const sum = (lane: Float64Array): number => {
   let s = 0;
   for (const x of lane) s += x;
@@ -217,7 +330,6 @@ const sum = (lane: Float64Array): number => {
 
 // -------------------------------------------------------------------- NdStream
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
 type AnyStream = NdStream<any>;
 
 /** An N-dimensional array whose first axis is a bounded or unbounded stream. */
@@ -268,6 +380,104 @@ export class NdStream<C extends Shape = number[]> implements AsyncIterable<Float
           );
         }
         yield { frames: 1, data: Float64Array.from(frame) };
+      }
+    });
+  }
+
+  /**
+   * A live stream fed by anything with `subscribe`: an RxJS Observable or
+   * Subject, a DOM-event wrapper, and so on. Each evaluation subscribes afresh
+   * and unsubscribes when it stops. Frames that arrive faster than they are
+   * consumed are buffered without limit.
+   */
+  static fromObservable<const C extends Shape>(
+    source: Subscribable<Frame>,
+    cell: C,
+  ): NdStream<Mutable<C>> {
+    return NdStream.from(() => observe(source), cell);
+  }
+
+  /**
+   * Turn an array of streams into one stream with a new first cell axis:
+   * N streams of shape `(T, ...cell)` become one of shape `(T, N, ...cell)`.
+   * Frames are paired by position, so frame `k` holds frame `k` of every input.
+   */
+  static stack<const T extends readonly AnyStream[]>(
+    streams: T,
+  ): NdStream<[T["length"], ...CellOf<T[number]>]> {
+    sameCells("stack", streams);
+    const bounded = streams.filter((s) => s.bounded).map((s) => s.length);
+    if (new Set(bounded).size > 1) {
+      throw new ShapeError(`stack: stream axes have different lengths: ${bounded.join(", ")}`);
+    }
+    const cell = streams[0]!.cell as Shape;
+    const cs = size(cell);
+    const n = streams.length;
+    return new NdStream(bounded[0] ?? Infinity, [n, ...cell], [...streams], async function* (its) {
+      for await (const { frames, pieces } of aligned(its)) {
+        const data = new Float64Array(frames * n * cs);
+        pieces.forEach(({ chunk, offset }, i) => {
+          for (let t = 0; t < frames; t++) {
+            const from = (offset + t) * cs;
+            data.set(chunk.data.subarray(from, from + cs), (t * n + i) * cs);
+          }
+        });
+        yield { frames, data };
+      }
+    });
+  }
+
+  /**
+   * Like `stack`, for streams that tick at their own pace: a frame is emitted
+   * whenever any input produces one, holding the most recent frame of the
+   * others (the "combine latest" of reactive libraries). Nothing is emitted
+   * until every input has produced a frame. The result is treated as
+   * unbounded, because how many frames it yields depends on timing.
+   */
+  static latest<const T extends readonly AnyStream[]>(
+    streams: T,
+  ): NdStream<[T["length"], ...CellOf<T[number]>]> {
+    sameCells("latest", streams);
+    const cell = streams[0]!.cell as Shape;
+    const cs = size(cell);
+    const n = streams.length;
+    return new NdStream(Infinity, [n, ...cell], [...streams], async function* (its) {
+      const current = new Float64Array(n * cs);
+      const seen = new Array<boolean>(n).fill(false);
+      let missing = n;
+      type Arrival = { i: number; r: IteratorResult<Chunk> };
+      const pending = new Map<number, Promise<Arrival>>();
+      const pull = (i: number): void => {
+        pending.set(
+          i,
+          its[i]!.next().then((r) => ({ i, r })),
+        );
+      };
+      its.forEach((_, i) => pull(i));
+      try {
+        while (pending.size > 0) {
+          const { i, r } = await Promise.race(pending.values());
+          pending.delete(i);
+          if (r.done) continue; // this input ended; the others carry on with its last frame
+          pull(i);
+          const out: Float64Array[] = [];
+          for (let t = 0; t < r.value.frames; t++) {
+            current.set(r.value.data.subarray(t * cs, (t + 1) * cs), i * cs);
+            if (!seen[i]) {
+              seen[i] = true;
+              missing--;
+            }
+            if (missing === 0) out.push(current.slice());
+          }
+          if (out.length === 0) continue;
+          const data = new Float64Array(out.length * n * cs);
+          out.forEach((frame, t) => data.set(frame, t * n * cs));
+          yield { frames: out.length, data };
+        }
+      } finally {
+        // Not awaited: an input that is waiting for its next frame would
+        // otherwise hold up everything that is shutting down.
+        for (const it of its) void it.return?.()?.catch(() => {});
       }
     });
   }
@@ -683,6 +893,71 @@ export class NdStream<C extends Shape = number[]> implements AsyncIterable<Float
     });
   }
 
+  // ---------------------------------------------------------- arrays of streams
+
+  /**
+   * Turn one stream into an array of streams, one per position along a cell
+   * axis: `(T, N, ...rest)` becomes N streams of `(T, ...rest)`. The reverse
+   * of `stack`. Used together in one expression the pieces share the source;
+   * to consume them separately from a one-shot source, `share()` it first.
+   */
+  unstack<A extends number = 1>(
+    axis?: A,
+    ..._check: AxisCheck<C, A>
+  ): NdStream<DropAxis<C, A>>[] {
+    const at = axis ?? 1;
+    const count = this.cell[at - 1];
+    if (at === 0 || count === undefined) {
+      throw new ShapeError(
+        `unstack: axis ${at} is not a cell axis of ${fmt(this.length, this.cell)}`,
+      );
+    }
+    return Array.from({ length: count }, (_, i) => this.reduceBy(at, (lane) => lane[i]!));
+  }
+
+  /**
+   * Make this stream safe to consume from several places at once: the source
+   * is read once and every consumer gets each frame. A consumer that starts
+   * late sees frames from that point on. When the last consumer stops, the
+   * source is released and the shared stream ends.
+   */
+  share(): NdStream<C> {
+    const upstream = this as AnyStream;
+    const queues = new Set<Chunk[]>();
+    let source: ChunkIter | undefined;
+    let done = false;
+    let pending: Promise<void> | null = null;
+    const pull = async (): Promise<void> => {
+      source ??= upstream.run();
+      const r = await source.next();
+      if (r.done) done = true;
+      else for (const q of queues) q.push(r.value);
+    };
+    return new NdStream(this.length, this.cell, [], () => {
+      const q: Chunk[] = [];
+      queues.add(q);
+      return {
+        async next(): Promise<IteratorResult<Chunk>> {
+          while (q.length === 0 && !done && queues.has(q)) {
+            pending ??= pull().finally(() => {
+              pending = null;
+            });
+            await pending;
+          }
+          const value = q.shift();
+          return value ? { done: false, value } : { done: true, value: undefined };
+        },
+        async return(): Promise<IteratorResult<Chunk>> {
+          if (queues.delete(q) && queues.size === 0 && !done) {
+            done = true;
+            void source?.return?.()?.catch(() => {});
+          }
+          return { done: true, value: undefined };
+        },
+      };
+    });
+  }
+
   // ------------------------------------------------------------------- data out
 
   /** Chunks of frames, as they arrive. */
@@ -730,16 +1005,96 @@ export class NdStream<C extends Shape = number[]> implements AsyncIterable<Float
     onError: (error: unknown) => void = (error) => {
       throw error;
     },
+    onComplete: () => void = () => {},
   ): () => void {
+    const frames = this.frames();
     let stopped = false;
     (async () => {
-      for await (const frame of this.frames()) {
-        if (stopped) break;
+      for await (const frame of frames) {
+        if (stopped) return;
         onFrame(frame);
       }
-    })().catch(onError);
+      if (!stopped) onComplete();
+    })().catch((error) => {
+      if (!stopped) onError(error);
+    });
     return () => {
       stopped = true;
+      void frames.return(undefined).catch(() => {});
     };
   }
+
+  /**
+   * This stream as an object with `subscribe`, for code that expects the
+   * observable contract. It also carries the `Symbol.observable` interop
+   * method. Every subscriber starts its own run.
+   *
+   * With RxJS no conversion is needed: `from(stream)` is an Observable of
+   * frames.
+   */
+  toObservable(): ObservableLike<Float64Array> {
+    const subscribe = (observer: Observer<Float64Array>): { unsubscribe(): void } => ({
+      unsubscribe: this.subscribe(
+        (frame) => observer.next?.(frame),
+        (error) => observer.error?.(error),
+        () => observer.complete?.(),
+      ),
+    });
+    const observable: Record<PropertyKey, unknown> = { subscribe };
+    const interop = (Symbol as unknown as { observable?: symbol }).observable ?? "@@observable";
+    observable[interop] = () => observable;
+    return observable as unknown as ObservableLike<Float64Array>;
+  }
+
+  /**
+   * The interop hook RxJS looks for, so that `from(stream)` subscribes to the
+   * stream instead of mistaking it for an array because it has a `length`.
+   */
+  "@@observable"(): ObservableLike<Float64Array> {
+    return this.toObservable();
+  }
+
+  /**
+   * The latest frame as a value that changes over time, for binding to a UI.
+   * The result follows the Svelte store contract and fits React's
+   * `useSyncExternalStore(store.subscribe, store.get)`. The stream starts
+   * running with the first listener and stops when the last one leaves.
+   */
+  toStore(initial?: ArrayLike<number>): Store<Float64Array | undefined> {
+    let value: Float64Array | undefined =
+      initial === undefined ? undefined : Float64Array.from(initial);
+    const listeners = new Set<(value: Float64Array | undefined) => void>();
+    let stop: (() => void) | undefined;
+    return {
+      get: () => value,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        listener(value);
+        stop ??= this.subscribe(
+          (frame) => {
+            value = frame;
+            for (const l of listeners) l(value);
+          },
+          () => {},
+        );
+        return () => {
+          listeners.delete(listener);
+          if (listeners.size === 0) {
+            stop?.();
+            stop = undefined;
+          }
+        };
+      },
+    };
+  }
+}
+
+// Environments that define Symbol.observable look the hook up under that key.
+const observableSymbol = (Symbol as unknown as { observable?: symbol }).observable;
+if (observableSymbol) {
+  Object.defineProperty(NdStream.prototype, observableSymbol, {
+    value: NdStream.prototype["@@observable"],
+    configurable: true,
+    writable: true,
+  });
 }

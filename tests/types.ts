@@ -36,6 +36,16 @@ export function typeChecks(): void {
   // scan produces its state shape
   expectType<NdStream<[2]>>()(sensors.scan([2], [0, 0], () => {}));
 
+  // an array of streams and a stream of arrays convert into each other
+  const pair = NdStream.stack([sensors, sensors]);
+  expectType<NdStream<[2, 3]>>()(pair);
+  expectType<NdStream<[3]>[]>()(pair.unstack());
+  expectType<NdStream<[2]>[]>()(pair.unstack(2));
+  expectType<NdStream<[2, 3]>>()(NdStream.latest([sensors, sensors]));
+  expectType<NdStream<[number, 3]>>()(NdStream.stack([sensors] as NdStream<[3]>[]));
+  expectType<NdStream<[3]>>()(sensors.share());
+  expectType<NdStream<[3]>>()(NdStream.fromObservable({ subscribe: () => {} }, [3]));
+
   // shapes typed loosely stay loose instead of failing
   const loose: NdStream = NdStream.spec([3] as number[]);
   expectType<NdStream<number[]>>()(loose.add(sensors));
@@ -50,6 +60,8 @@ export function typeChecks(): void {
   sensors.sum(2);
   // @ts-expect-error axis 0 is the stream axis
   sensors.mean(0);
+  // @ts-expect-error a (T, 3) stream has no axis 2 to unstack
+  sensors.unstack(2);
   // @ts-expect-error a rank-2 cell does not fit inside a rank-1 frame
   sensors.lift(2, [], () => {});
 }
