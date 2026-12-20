@@ -9,6 +9,18 @@
 //! both. Shapes are checked when an expression is built, before any data is
 //! pulled, and every building method returns a [`Result`].
 //!
+//! # Engine
+//!
+//! * **Fused.** Chains of elementwise operations (`add`, `mul`, `sqrt`, `map`,
+//!   ...) collapse into one kernel that is evaluated block by block, so a long
+//!   expression makes one pass over the data with no full-size temporaries.
+//! * **Parallel.** Kernels, reductions and `lift` split large chunks across
+//!   threads. Set `NDSTREAM_THREADS` to override the thread count.
+//! * **Thread-safe.** `NdStream` is `Send + Sync`.
+//!
+//! The [`ffi`] module exposes the engine through a C interface, which is how
+//! the Python package runs on it.
+//!
 //! ```
 //! use ndstream::NdStream;
 //!
@@ -17,10 +29,11 @@
 //! assert_eq!(total.collect().unwrap(), (vec![2], vec![12., 30.]));
 //! ```
 
-use std::cell::RefCell;
+pub mod ffi;
+
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Length of the stream axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,12 +71,43 @@ pub struct Chunk {
     pub data: Vec<f64>,
 }
 
-type ChunkIter = Box<dyn Iterator<Item = Rc<Chunk>>>;
-type FrameSource = Box<dyn Fn() -> Box<dyn Iterator<Item = Vec<f64>>>>;
+/// Elementwise operations on one value that the engine can fuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Abs,
+    Sqrt,
+    Exp,
+    Ln,
+}
+
+/// Elementwise operations on two values that the engine can fuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    /// Smaller of the two; NaN if either is NaN.
+    Min,
+    /// Larger of the two; NaN if either is NaN.
+    Max,
+}
+
+type ChunkIter = Box<dyn Iterator<Item = Arc<Chunk>> + Send>;
+type MakeFn = Box<dyn Fn(Vec<ChunkIter>) -> ChunkIter + Send + Sync>;
+type Fn1 = Arc<dyn Fn(f64) -> f64 + Send + Sync>;
+type Fn2 = Arc<dyn Fn(f64, f64) -> f64 + Send + Sync>;
+type LaneFn = Arc<dyn Fn(&[f64]) -> f64 + Send + Sync>;
+pub(crate) type ChunkSource = Box<dyn Fn() -> Box<dyn Iterator<Item = Chunk> + Send> + Send + Sync>;
 
 struct Node {
     parents: Vec<NdStream>,
-    make: Box<dyn Fn(Vec<ChunkIter>) -> ChunkIter>,
+    make: MakeFn,
+    /// Present on elementwise nodes, so later elementwise ops can extend the
+    /// kernel instead of stacking a new node on top.
+    fused: Option<Fused>,
 }
 
 /// An N-dimensional array whose first axis is a bounded or unbounded stream.
@@ -71,7 +115,7 @@ struct Node {
 pub struct NdStream {
     len: Len,
     cell: Vec<usize>,
-    node: Rc<Node>,
+    node: Arc<Node>,
 }
 
 /// Right-hand side of an arithmetic method: another stream or a scalar.
@@ -163,24 +207,260 @@ fn index_map(src: &[usize], out: &[usize]) -> Vec<usize> {
     map
 }
 
+// ----------------------------------------------------------------- parallelism
+
+/// Elements evaluated per kernel block; small enough to stay in cache.
+const BLOCK: usize = 1024;
+/// Chunks with fewer output values than this run on the calling thread.
+const PAR_MIN: usize = 1 << 16;
+
+/// Number of worker threads the engine uses for large chunks.
+pub fn threads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("NDSTREAM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    })
+}
+
+/// Fill `out` by calling `f(start, part)` on disjoint parts whose boundaries
+/// fall on multiples of `unit`. Large outputs are split across threads.
+fn par_fill(out: &mut [f64], unit: usize, f: impl Fn(usize, &mut [f64]) + Sync) {
+    let t = threads();
+    if t <= 1 || out.len() < PAR_MIN || out.len() <= unit {
+        f(0, out);
+        return;
+    }
+    let per = out.len().div_ceil(unit).div_ceil(t) * unit;
+    std::thread::scope(|scope| {
+        for (i, part) in out.chunks_mut(per).enumerate() {
+            let f = &f;
+            scope.spawn(move || f(i * per, part));
+        }
+    });
+}
+
+// ---------------------------------------------------------------- fused kernel
+
+#[derive(Clone)]
+enum Instr {
+    /// Read input `i` into this register.
+    Load(usize),
+    Un(UnOp, usize),
+    Bin(BinOp, usize, usize),
+    /// register `op` scalar
+    BinS(BinOp, usize, f64),
+    /// scalar `op` register
+    SBin(BinOp, f64, usize),
+    Call1(Fn1, usize),
+    Call2(Fn2, usize, usize),
+}
+
+#[derive(Clone)]
+struct Input {
+    stream: NdStream,
+    /// `None` when the input already has the output cell shape.
+    map: Option<Arc<Vec<usize>>>,
+}
+
+/// A straight-line program over registers; the last register is the result.
+#[derive(Clone)]
+struct Fused {
+    inputs: Vec<Input>,
+    prog: Vec<Instr>,
+}
+
+impl Fused {
+    fn new() -> Fused {
+        Fused { inputs: Vec::new(), prog: Vec::new() }
+    }
+
+    /// Bring `s` into the program and return the register holding it. If `s` is
+    /// itself a fused node of the same cell shape its program is inlined.
+    fn absorb(&mut self, s: &NdStream, out_cell: &[usize]) -> usize {
+        if let Some(child) = s.node.fused.as_ref().filter(|_| s.cell == out_cell) {
+            let reg_base = self.prog.len();
+            let remap: Vec<usize> = child.inputs.iter().map(|i| self.input(i.clone())).collect();
+            for ins in &child.prog {
+                self.prog.push(match ins {
+                    Instr::Load(i) => Instr::Load(remap[*i]),
+                    Instr::Un(op, a) => Instr::Un(*op, a + reg_base),
+                    Instr::Bin(op, a, b) => Instr::Bin(*op, a + reg_base, b + reg_base),
+                    Instr::BinS(op, a, s) => Instr::BinS(*op, a + reg_base, *s),
+                    Instr::SBin(op, s, a) => Instr::SBin(*op, *s, a + reg_base),
+                    Instr::Call1(f, a) => Instr::Call1(f.clone(), a + reg_base),
+                    Instr::Call2(f, a, b) => Instr::Call2(f.clone(), a + reg_base, b + reg_base),
+                });
+            }
+        } else {
+            let map = (s.cell != out_cell).then(|| Arc::new(index_map(&s.cell, out_cell)));
+            let i = self.input(Input { stream: s.clone(), map });
+            self.prog.push(Instr::Load(i));
+        }
+        self.prog.len() - 1
+    }
+
+    fn input(&mut self, input: Input) -> usize {
+        let same = |i: &Input| {
+            i.stream.id() == input.stream.id() && i.map.is_none() && input.map.is_none()
+        };
+        if let Some(pos) = self.inputs.iter().position(same) {
+            return pos;
+        }
+        self.inputs.push(input);
+        self.inputs.len() - 1
+    }
+}
+
+struct Slice<'a> {
+    data: &'a [f64],
+    map: Option<&'a [usize]>,
+    cell_size: usize,
+}
+
+#[inline]
+fn apply1(dst: &mut [f64], a: &[f64], f: impl Fn(f64) -> f64) {
+    for (d, &x) in dst.iter_mut().zip(a) {
+        *d = f(x);
+    }
+}
+
+#[inline]
+fn apply2(dst: &mut [f64], a: &[f64], b: &[f64], f: impl Fn(f64, f64) -> f64) {
+    for ((d, &x), &y) in dst.iter_mut().zip(a).zip(b) {
+        *d = f(x, y);
+    }
+}
+
+#[inline]
+fn nan_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.min(b)
+    }
+}
+
+#[inline]
+fn nan_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
+}
+
+/// Dispatch on the operation once per block, so each inner loop is a plain
+/// arithmetic loop the compiler can vectorize.
+macro_rules! with_binary {
+    ($op:expr, |$f:ident| $body:expr) => {
+        match $op {
+            BinOp::Add => {
+                let $f = |x: f64, y: f64| x + y;
+                $body
+            }
+            BinOp::Sub => {
+                let $f = |x: f64, y: f64| x - y;
+                $body
+            }
+            BinOp::Mul => {
+                let $f = |x: f64, y: f64| x * y;
+                $body
+            }
+            BinOp::Div => {
+                let $f = |x: f64, y: f64| x / y;
+                $body
+            }
+            BinOp::Pow => {
+                let $f = |x: f64, y: f64| x.powf(y);
+                $body
+            }
+            BinOp::Min => {
+                let $f = nan_min;
+                $body
+            }
+            BinOp::Max => {
+                let $f = nan_max;
+                $body
+            }
+        }
+    };
+}
+
+fn eval(prog: &[Instr], inputs: &[Slice<'_>], out_cell_size: usize, start: usize, dst: &mut [f64]) {
+    let mut regs: Vec<Vec<f64>> = vec![vec![0.0; BLOCK.min(dst.len())]; prog.len()];
+    for (bi, block) in dst.chunks_mut(BLOCK).enumerate() {
+        let s = start + bi * BLOCK;
+        let n = block.len();
+        for (r, ins) in prog.iter().enumerate() {
+            let (done, rest) = regs.split_at_mut(r);
+            let cur = &mut rest[0][..n];
+            match ins {
+                Instr::Load(i) => {
+                    let input = &inputs[*i];
+                    match input.map {
+                        None => cur.copy_from_slice(&input.data[s..s + n]),
+                        Some(map) => {
+                            for (j, c) in cur.iter_mut().enumerate() {
+                                let e = s + j;
+                                *c = input.data
+                                    [(e / out_cell_size) * input.cell_size + map[e % out_cell_size]];
+                            }
+                        }
+                    }
+                }
+                Instr::Un(op, a) => {
+                    let a = &done[*a][..n];
+                    match op {
+                        UnOp::Neg => apply1(cur, a, |x| -x),
+                        UnOp::Abs => apply1(cur, a, f64::abs),
+                        UnOp::Sqrt => apply1(cur, a, f64::sqrt),
+                        UnOp::Exp => apply1(cur, a, f64::exp),
+                        UnOp::Ln => apply1(cur, a, f64::ln),
+                    }
+                }
+                Instr::Bin(op, a, b) => {
+                    let (a, b) = (&done[*a][..n], &done[*b][..n]);
+                    with_binary!(op, |f| apply2(cur, a, b, f))
+                }
+                Instr::BinS(op, a, s) => {
+                    let (a, s) = (&done[*a][..n], *s);
+                    with_binary!(op, |f| apply1(cur, a, |x| f(x, s)))
+                }
+                Instr::SBin(op, s, a) => {
+                    let (a, s) = (&done[*a][..n], *s);
+                    with_binary!(op, |f| apply1(cur, a, |x| f(s, x)))
+                }
+                Instr::Call1(f, a) => apply1(cur, &done[*a][..n], |x| f(x)),
+                Instr::Call2(f, a, b) => apply2(cur, &done[*a][..n], &done[*b][..n], |x, y| f(x, y)),
+            }
+        }
+        block.copy_from_slice(&regs[prog.len() - 1][..n]);
+    }
+}
+
 // ------------------------------------------------------------------ evaluation
 
 struct TeeShared {
     src: ChunkIter,
-    queues: Vec<VecDeque<Rc<Chunk>>>,
+    queues: Vec<VecDeque<Arc<Chunk>>>,
     done: bool,
 }
 
 struct TeeHandle {
-    shared: Rc<RefCell<TeeShared>>,
+    shared: Arc<Mutex<TeeShared>>,
     idx: usize,
 }
 
 impl Iterator for TeeHandle {
-    type Item = Rc<Chunk>;
+    type Item = Arc<Chunk>;
 
-    fn next(&mut self) -> Option<Rc<Chunk>> {
-        let mut s = self.shared.borrow_mut();
+    fn next(&mut self) -> Option<Arc<Chunk>> {
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let s = &mut *guard;
         if let Some(c) = s.queues[self.idx].pop_front() {
             return Some(c);
         }
@@ -205,7 +485,7 @@ impl Iterator for TeeHandle {
 }
 
 fn tee(src: ChunkIter, n: usize) -> Vec<ChunkIter> {
-    let shared = Rc::new(RefCell::new(TeeShared {
+    let shared = Arc::new(Mutex::new(TeeShared {
         src,
         queues: (0..n).map(|_| VecDeque::new()).collect(),
         done: false,
@@ -240,18 +520,87 @@ fn get(
     pool.get_mut(&id).and_then(Vec::pop).expect("one iterator per consumer")
 }
 
+/// A chunk and the frame at which the unread part of it starts.
+type Piece = (Arc<Chunk>, usize);
+
+/// Pulls from several iterators and hands out pieces cut to a common length.
+struct Aligned {
+    its: Vec<ChunkIter>,
+    bufs: Vec<Option<Piece>>,
+}
+
+impl Aligned {
+    fn new(its: Vec<ChunkIter>) -> Aligned {
+        let bufs = its.iter().map(|_| None).collect();
+        Aligned { its, bufs }
+    }
+
+    /// The next group of pieces and the number of frames in each.
+    fn next(&mut self) -> Option<(Vec<Piece>, usize)> {
+        for (it, buf) in self.its.iter_mut().zip(&mut self.bufs) {
+            if buf.is_none() {
+                *buf = Some((it.next()?, 0));
+            }
+        }
+        let k = self.bufs.iter().flatten().map(|(c, o)| c.frames - o).min()?;
+        let group: Vec<Piece> = self.bufs.iter().flatten().cloned().collect();
+        for buf in &mut self.bufs {
+            if let Some((c, o)) = buf.take() {
+                if o + k < c.frames {
+                    *buf = Some((c, o + k));
+                }
+            }
+        }
+        Some((group, k))
+    }
+}
+
+enum Reducer {
+    Sum,
+    Mean,
+    Var,
+    Std,
+    Min,
+    Max,
+    Index(usize),
+    Custom(LaneFn),
+}
+
+impl Reducer {
+    fn apply(&self, lane: &[f64]) -> f64 {
+        let n = lane.len() as f64;
+        match self {
+            Reducer::Sum => lane.iter().sum(),
+            Reducer::Mean => lane.iter().sum::<f64>() / n,
+            Reducer::Var | Reducer::Std => {
+                let mean = lane.iter().sum::<f64>() / n;
+                let var = lane.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n;
+                if matches!(self, Reducer::Std) {
+                    var.sqrt()
+                } else {
+                    var
+                }
+            }
+            Reducer::Min => lane.iter().copied().fold(f64::INFINITY, nan_min),
+            Reducer::Max => lane.iter().copied().fold(f64::NEG_INFINITY, nan_max),
+            Reducer::Index(i) => lane[*i],
+            Reducer::Custom(f) => f(lane),
+        }
+    }
+}
+
 impl NdStream {
     fn new(
         len: Len,
         cell: Vec<usize>,
         parents: Vec<NdStream>,
-        make: impl Fn(Vec<ChunkIter>) -> ChunkIter + 'static,
+        make: impl Fn(Vec<ChunkIter>) -> ChunkIter + Send + Sync + 'static,
     ) -> NdStream {
-        NdStream { len, cell, node: Rc::new(Node { parents, make: Box::new(make) }) }
+        NdStream { len, cell, node: Arc::new(Node { parents, make: Box::new(make), fused: None }) }
     }
 
     fn id(&self) -> usize {
-        Rc::as_ptr(&self.node) as usize
+        Arc::as_ptr(&self.node) as usize
     }
 
     fn run(&self) -> ChunkIter {
@@ -264,30 +613,32 @@ impl NdStream {
     fn unary(
         &self,
         cell: Vec<usize>,
-        f: impl Fn(&Chunk) -> Chunk + 'static,
+        f: impl Fn(&Chunk) -> Chunk + Send + Sync + 'static,
     ) -> NdStream {
-        let f = Rc::new(f);
+        let f = Arc::new(f);
         NdStream::new(self.len, cell, vec![self.clone()], move |mut its| {
             let f = f.clone();
-            Box::new(its.remove(0).map(move |c| Rc::new(f(&c))))
+            Box::new(its.remove(0).map(move |c| Arc::new(f(&c))))
         })
     }
 
-    fn from_source(cell: &[usize], len: Len, source: FrameSource) -> Result<NdStream> {
+    /// A stream produced by `source`, which yields whole chunks.
+    pub(crate) fn from_chunks(cell: &[usize], len: Len, source: ChunkSource) -> Result<NdStream> {
         check_cell(cell)?;
         let cs = size(cell);
         let shape = cell.to_vec();
         Ok(NdStream::new(len, cell.to_vec(), vec![], move |_| {
             let shape = shape.clone();
-            Box::new(source().map(move |frame| {
+            Box::new(source().filter(|c| c.frames > 0).map(move |c| {
                 assert_eq!(
-                    frame.len(),
-                    cs,
-                    "source produced a frame of {} values for cell shape {:?}",
-                    frame.len(),
+                    c.data.len(),
+                    c.frames * cs,
+                    "source produced {} values for {} frames of cell shape {:?}",
+                    c.data.len(),
+                    c.frames,
                     shape
                 );
-                Rc::new(Chunk { frames: 1, data: frame })
+                Arc::new(c)
             }))
         }))
     }
@@ -297,7 +648,9 @@ impl NdStream {
     /// A bounded stream over stored data. `shape[0]` is the stream axis.
     pub fn from_vec(shape: &[usize], data: Vec<f64>) -> Result<NdStream> {
         let Some((&frames, cell)) = shape.split_first() else {
-            return Err(Error::Shape("from_vec needs at least one axis; axis 0 is the stream axis".into()));
+            return Err(Error::Shape(
+                "from_vec needs at least one axis; axis 0 is the stream axis".into(),
+            ));
         };
         check_cell(cell)?;
         if data.len() != frames * size(cell) {
@@ -307,7 +660,7 @@ impl NdStream {
                 shape
             )));
         }
-        let chunk = Rc::new(Chunk { frames, data });
+        let chunk = Arc::new(Chunk { frames, data });
         Ok(NdStream::new(Len::Bounded(frames), cell.to_vec(), vec![], move |_| {
             Box::new(Some(chunk.clone()).filter(|c| c.frames > 0).into_iter())
         }))
@@ -320,15 +673,19 @@ impl NdStream {
     /// or if the stream is run a second time.
     pub fn from_frames<I>(cell: &[usize], frames: I) -> Result<NdStream>
     where
-        I: Iterator<Item = Vec<f64>> + 'static,
+        I: Iterator<Item = Vec<f64>> + Send + 'static,
     {
-        let slot: RefCell<Option<Box<dyn Iterator<Item = Vec<f64>>>>> =
-            RefCell::new(Some(Box::new(frames)));
-        NdStream::from_source(
+        let slot: Mutex<Option<I>> = Mutex::new(Some(frames));
+        NdStream::from_chunks(
             cell,
             Len::Unbounded,
             Box::new(move || {
-                slot.borrow_mut().take().expect("a from_frames stream can be run only once")
+                let frames = slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .expect("a from_frames stream can be run only once");
+                Box::new(frames.map(|data| Chunk { frames: 1, data }))
             }),
         )
     }
@@ -336,18 +693,24 @@ impl NdStream {
     /// An unbounded stream that asks `source` for a fresh iterator on every run.
     pub fn from_fn<F, I>(cell: &[usize], source: F) -> Result<NdStream>
     where
-        F: Fn() -> I + 'static,
-        I: Iterator<Item = Vec<f64>> + 'static,
+        F: Fn() -> I + Send + Sync + 'static,
+        I: Iterator<Item = Vec<f64>> + Send + 'static,
     {
-        NdStream::from_source(cell, Len::Unbounded, Box::new(move || Box::new(source())))
+        NdStream::from_chunks(
+            cell,
+            Len::Unbounded,
+            Box::new(move || Box::new(source().map(|data| Chunk { frames: 1, data }))),
+        )
     }
 
     /// A stream with a shape and no data, for checking a pipeline before it runs.
     pub fn spec(cell: &[usize]) -> Result<NdStream> {
-        NdStream::from_source(
+        NdStream::from_chunks(
             cell,
             Len::Unbounded,
-            Box::new(|| panic!("a spec stream carries no data; it exists only for shape checks")),
+            Box::new(|| -> Box<dyn Iterator<Item = Chunk> + Send> {
+                panic!("a spec stream carries no data; it exists only for shape checks")
+            }),
         )
     }
 
@@ -368,30 +731,65 @@ impl NdStream {
         1 + self.cell.len()
     }
 
+    /// Number of elementwise steps fused into this node's kernel (0 if the
+    /// node is not elementwise). Useful for checking that fusion happened.
+    pub fn fused_ops(&self) -> usize {
+        self.node.fused.as_ref().map_or(0, |f| {
+            f.prog.iter().filter(|i| !matches!(i, Instr::Load(_))).count()
+        })
+    }
+
     fn shape_str(&self) -> String {
         fmt_shape(self.len, &self.cell)
     }
 
     // ------------------------------------------------------------ elementwise
 
-    /// Apply `f` to every value.
-    pub fn map(&self, f: impl Fn(f64) -> f64 + 'static) -> NdStream {
-        self.unary(self.cell.clone(), move |c| Chunk {
-            frames: c.frames,
-            data: c.data.iter().map(|&x| f(x)).collect(),
-        })
+    /// Build an elementwise node from a fused program.
+    fn kernel(len: Len, cell: Vec<usize>, fused: Fused) -> NdStream {
+        let so = size(&cell);
+        let parents: Vec<NdStream> = fused.inputs.iter().map(|i| i.stream.clone()).collect();
+        let sizes: Vec<usize> = parents.iter().map(|p| size(&p.cell)).collect();
+        let run = fused.clone();
+        let make = move |its: Vec<ChunkIter>| -> ChunkIter {
+            let mut aligned = Aligned::new(its);
+            let (run, sizes) = (run.clone(), sizes.clone());
+            Box::new(std::iter::from_fn(move || {
+                let (group, k) = aligned.next()?;
+                let inputs: Vec<Slice<'_>> = group
+                    .iter()
+                    .zip(&run.inputs)
+                    .zip(&sizes)
+                    .map(|(((c, o), input), &cs)| Slice {
+                        data: &c.data[o * cs..(o + k) * cs],
+                        map: input.map.as_ref().map(|m| m.as_slice()),
+                        cell_size: cs,
+                    })
+                    .collect();
+                let mut data = vec![0.0; k * so];
+                par_fill(&mut data, BLOCK, |start, part| eval(&run.prog, &inputs, so, start, part));
+                Some(Arc::new(Chunk { frames: k, data }))
+            }))
+        };
+        NdStream {
+            len,
+            cell,
+            node: Arc::new(Node { parents, make: Box::new(make), fused: Some(fused) }),
+        }
     }
 
-    /// Combine with another stream or a scalar; cells broadcast like NumPy.
-    pub fn zip_with<'a>(
+    fn unary_instr(&self, instr: impl FnOnce(usize) -> Instr) -> NdStream {
+        let mut fused = Fused::new();
+        let r = fused.absorb(self, &self.cell);
+        fused.prog.push(instr(r));
+        NdStream::kernel(self.len, self.cell.clone(), fused)
+    }
+
+    fn binary_instr(
         &self,
-        rhs: impl Into<Operand<'a>>,
-        f: impl Fn(f64, f64) -> f64 + 'static,
+        other: &NdStream,
+        instr: impl FnOnce(usize, usize) -> Instr,
     ) -> Result<NdStream> {
-        let other = match rhs.into() {
-            Operand::Scalar(s) => return Ok(self.map(move |x| f(x, s))),
-            Operand::Stream(o) => o,
-        };
         let len = match (self.len, other.len) {
             (Len::Bounded(a), Len::Bounded(b)) if a != b => {
                 return Err(Error::Shape(format!(
@@ -409,57 +807,98 @@ impl NdStream {
                 self.cell, other.cell
             ))
         })?;
-        let (sa, sb, so) = (size(&self.cell), size(&other.cell), size(&cell));
-        let ia = Rc::new(index_map(&self.cell, &cell));
-        let ib = Rc::new(index_map(&other.cell, &cell));
-        let f = Rc::new(f);
-        Ok(NdStream::new(len, cell, vec![self.clone(), other.clone()], move |mut its| {
-            let mut b = its.pop().expect("two parents");
-            let mut a = its.pop().expect("two parents");
-            let (ia, ib, f) = (ia.clone(), ib.clone(), f.clone());
-            let mut ba: Option<(Rc<Chunk>, usize)> = None;
-            let mut bb: Option<(Rc<Chunk>, usize)> = None;
-            Box::new(std::iter::from_fn(move || {
-                if ba.is_none() {
-                    ba = Some((a.next()?, 0));
-                }
-                if bb.is_none() {
-                    bb = Some((b.next()?, 0));
-                }
-                let (ca, oa) = ba.take()?;
-                let (cb, ob) = bb.take()?;
-                let k = (ca.frames - oa).min(cb.frames - ob);
-                let mut out = Vec::with_capacity(k * so);
-                for t in 0..k {
-                    let fa = &ca.data[(oa + t) * sa..(oa + t + 1) * sa];
-                    let fb = &cb.data[(ob + t) * sb..(ob + t + 1) * sb];
-                    out.extend((0..so).map(|j| f(fa[ia[j]], fb[ib[j]])));
-                }
-                if oa + k < ca.frames {
-                    ba = Some((ca, oa + k));
-                }
-                if ob + k < cb.frames {
-                    bb = Some((cb, ob + k));
-                }
-                Some(Rc::new(Chunk { frames: k, data: out }))
-            }))
-        }))
+        let mut fused = Fused::new();
+        let a = fused.absorb(self, &cell);
+        let b = fused.absorb(other, &cell);
+        fused.prog.push(instr(a, b));
+        Ok(NdStream::kernel(len, cell, fused))
+    }
+
+    /// Apply `f` to every value.
+    pub fn map(&self, f: impl Fn(f64) -> f64 + Send + Sync + 'static) -> NdStream {
+        let f: Fn1 = Arc::new(f);
+        self.unary_instr(|r| Instr::Call1(f, r))
+    }
+
+    /// Combine with another stream or a scalar; cells broadcast like NumPy.
+    pub fn zip_with<'a>(
+        &self,
+        rhs: impl Into<Operand<'a>>,
+        f: impl Fn(f64, f64) -> f64 + Send + Sync + 'static,
+    ) -> Result<NdStream> {
+        match rhs.into() {
+            Operand::Scalar(s) => Ok(self.map(move |x| f(x, s))),
+            Operand::Stream(o) => {
+                let f: Fn2 = Arc::new(f);
+                self.binary_instr(o, |a, b| Instr::Call2(f, a, b))
+            }
+        }
+    }
+
+    /// A built-in elementwise operation on one value.
+    pub fn unary_op(&self, op: UnOp) -> NdStream {
+        self.unary_instr(|r| Instr::Un(op, r))
+    }
+
+    /// A built-in elementwise operation: `self op rhs`.
+    pub fn binary_op<'a>(&self, op: BinOp, rhs: impl Into<Operand<'a>>) -> Result<NdStream> {
+        match rhs.into() {
+            Operand::Scalar(s) => Ok(self.unary_instr(|r| Instr::BinS(op, r, s))),
+            Operand::Stream(o) => self.binary_instr(o, |a, b| Instr::Bin(op, a, b)),
+        }
+    }
+
+    /// A built-in elementwise operation with the scalar on the left: `lhs op self`.
+    pub fn scalar_op(&self, lhs: f64, op: BinOp) -> NdStream {
+        self.unary_instr(|r| Instr::SBin(op, lhs, r))
     }
 
     pub fn add<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<NdStream> {
-        self.zip_with(rhs, |a, b| a + b)
+        self.binary_op(BinOp::Add, rhs)
     }
 
     pub fn sub<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<NdStream> {
-        self.zip_with(rhs, |a, b| a - b)
+        self.binary_op(BinOp::Sub, rhs)
     }
 
     pub fn mul<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<NdStream> {
-        self.zip_with(rhs, |a, b| a * b)
+        self.binary_op(BinOp::Mul, rhs)
     }
 
     pub fn div<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<NdStream> {
-        self.zip_with(rhs, |a, b| a / b)
+        self.binary_op(BinOp::Div, rhs)
+    }
+
+    pub fn pow<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<NdStream> {
+        self.binary_op(BinOp::Pow, rhs)
+    }
+
+    pub fn minimum<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<NdStream> {
+        self.binary_op(BinOp::Min, rhs)
+    }
+
+    pub fn maximum<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<NdStream> {
+        self.binary_op(BinOp::Max, rhs)
+    }
+
+    pub fn neg(&self) -> NdStream {
+        self.unary_op(UnOp::Neg)
+    }
+
+    pub fn abs(&self) -> NdStream {
+        self.unary_op(UnOp::Abs)
+    }
+
+    pub fn sqrt(&self) -> NdStream {
+        self.unary_op(UnOp::Sqrt)
+    }
+
+    pub fn exp(&self) -> NdStream {
+        self.unary_op(UnOp::Exp)
+    }
+
+    pub fn ln(&self) -> NdStream {
+        self.unary_op(UnOp::Ln)
     }
 
     // ------------------------------------------------------------------- lift
@@ -468,12 +907,12 @@ impl NdStream {
     ///
     /// `f` reads one cell (the trailing `rank` axes, row-major) and writes one
     /// output cell of shape `out_shape`. All outer axes, including the stream
-    /// axis, are mapped over.
+    /// axis, are mapped over; large chunks are split across threads.
     pub fn lift(
         &self,
         rank: usize,
         out_shape: &[usize],
-        f: impl Fn(&[f64], &mut [f64]) + 'static,
+        f: impl Fn(&[f64], &mut [f64]) + Send + Sync + 'static,
     ) -> Result<NdStream> {
         if rank > self.cell.len() {
             return Err(Error::Shape(format!(
@@ -490,21 +929,20 @@ impl NdStream {
         let mut cell = self.cell[..split].to_vec();
         cell.extend_from_slice(out_shape);
         Ok(self.unary(cell, move |c| {
-            let n = c.frames * per_frame;
-            let mut data = vec![0.0; n * n_out];
-            for j in 0..n {
-                f(&c.data[j * n_in..(j + 1) * n_in], &mut data[j * n_out..(j + 1) * n_out]);
-            }
+            let mut data = vec![0.0; c.frames * per_frame * n_out];
+            par_fill(&mut data, n_out, |start, part| {
+                let first = start / n_out;
+                for (j, out) in part.chunks_mut(n_out).enumerate() {
+                    f(&c.data[(first + j) * n_in..(first + j + 1) * n_in], out);
+                }
+            });
             Chunk { frames: c.frames, data }
         }))
     }
 
     // ------------------------------------------------------------- reductions
 
-    /// Reduce one cell axis with `f`, which receives each lane along that axis.
-    ///
-    /// `axis` counts from the stream axis, so the first cell axis is 1.
-    pub fn reduce(&self, axis: usize, f: impl Fn(&[f64]) -> f64 + 'static) -> Result<NdStream> {
+    fn reduce_with(&self, axis: usize, reducer: Reducer) -> Result<NdStream> {
         if axis == 0 {
             return Err(match self.len {
                 Len::Unbounded => Error::Unbounded(format!(
@@ -528,49 +966,69 @@ impl NdStream {
         let j = axis - 1;
         let (outer, n, inner) = (size(&self.cell[..j]), self.cell[j], size(&self.cell[j + 1..]));
         let cs = outer * n * inner;
+        let per_frame = outer * inner;
         let mut cell = self.cell.clone();
         cell.remove(j);
         Ok(self.unary(cell, move |c| {
-            let mut data = Vec::with_capacity(c.frames * outer * inner);
-            let mut lane = vec![0.0; n];
-            for t in 0..c.frames {
-                let frame = &c.data[t * cs..(t + 1) * cs];
-                for o in 0..outer {
-                    for i in 0..inner {
+            let mut data = vec![0.0; c.frames * per_frame];
+            par_fill(&mut data, per_frame, |start, part| {
+                let mut lane = vec![0.0; n];
+                for (e, out) in part.iter_mut().enumerate() {
+                    let pos = start + e;
+                    let (t, within) = (pos / per_frame, pos % per_frame);
+                    let (o, i) = (within / inner, within % inner);
+                    let base = t * cs + o * n * inner + i;
+                    *out = if inner == 1 {
+                        reducer.apply(&c.data[base..base + n])
+                    } else {
                         for (q, slot) in lane.iter_mut().enumerate() {
-                            *slot = frame[(o * n + q) * inner + i];
+                            *slot = c.data[base + q * inner];
                         }
-                        data.push(f(&lane));
-                    }
+                        reducer.apply(&lane)
+                    };
                 }
-            }
+            });
             Chunk { frames: c.frames, data }
         }))
     }
 
+    /// Reduce one cell axis with `f`, which receives each lane along that axis.
+    ///
+    /// `axis` counts from the stream axis, so the first cell axis is 1.
+    pub fn reduce(
+        &self,
+        axis: usize,
+        f: impl Fn(&[f64]) -> f64 + Send + Sync + 'static,
+    ) -> Result<NdStream> {
+        self.reduce_with(axis, Reducer::Custom(Arc::new(f)))
+    }
+
     pub fn sum(&self, axis: usize) -> Result<NdStream> {
-        self.reduce(axis, |lane| lane.iter().sum())
+        self.reduce_with(axis, Reducer::Sum)
     }
 
     pub fn mean(&self, axis: usize) -> Result<NdStream> {
-        self.reduce(axis, |lane| lane.iter().sum::<f64>() / lane.len() as f64)
+        self.reduce_with(axis, Reducer::Mean)
     }
 
-    pub fn min(&self, axis: usize) -> Result<NdStream> {
-        self.reduce(axis, |lane| lane.iter().copied().fold(f64::INFINITY, f64::min))
-    }
-
-    pub fn max(&self, axis: usize) -> Result<NdStream> {
-        self.reduce(axis, |lane| lane.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+    /// Population variance along a cell axis.
+    pub fn var(&self, axis: usize) -> Result<NdStream> {
+        self.reduce_with(axis, Reducer::Var)
     }
 
     /// Population standard deviation along a cell axis.
     pub fn std(&self, axis: usize) -> Result<NdStream> {
-        self.reduce(axis, |lane| {
-            let n = lane.len() as f64;
-            let mean = lane.iter().sum::<f64>() / n;
-            (lane.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n).sqrt()
-        })
+        self.reduce_with(axis, Reducer::Std)
+    }
+
+    /// Smallest value along a cell axis; NaN if the lane holds a NaN.
+    pub fn min(&self, axis: usize) -> Result<NdStream> {
+        self.reduce_with(axis, Reducer::Min)
+    }
+
+    /// Largest value along a cell axis; NaN if the lane holds a NaN.
+    pub fn max(&self, axis: usize) -> Result<NdStream> {
+        self.reduce_with(axis, Reducer::Max)
     }
 
     /// Select position `i` along a cell axis, removing that axis.
@@ -586,7 +1044,7 @@ impl NdStream {
                 self.shape_str()
             )));
         }
-        self.reduce(axis, move |lane| lane[i])
+        self.reduce_with(axis, Reducer::Index(i))
     }
 
     // ------------------------------------------------------------ stream axis
@@ -625,24 +1083,40 @@ impl NdStream {
                     start = skip;
                     skip = 0;
                 }
-                buf.extend_from_slice(&c.data[start * cs..]);
-                let n = buf.len() / cs;
+                // With nothing carried over, read windows straight from the chunk.
+                let incoming = &c.data[start * cs..];
+                let joined;
+                let src: &[f64] = if buf.is_empty() {
+                    incoming
+                } else {
+                    buf.extend_from_slice(incoming);
+                    joined = std::mem::take(&mut buf);
+                    &joined
+                };
+                let n = src.len() / cs;
                 if n < size_ {
+                    buf = src.to_vec();
                     continue;
                 }
                 let m = (n - size_) / step + 1;
-                let mut data = Vec::with_capacity(m * size_ * cs);
-                for w in 0..m {
-                    data.extend_from_slice(&buf[w * step * cs..(w * step + size_) * cs]);
-                }
+                let width = size_ * cs;
+                let mut data = vec![0.0; m * width];
+                par_fill(&mut data, width, |at, part| {
+                    let first = at / width;
+                    for (w, out) in part.chunks_mut(width).enumerate() {
+                        let from = (first + w) * step * cs;
+                        out.copy_from_slice(&src[from..from + width]);
+                    }
+                });
                 let consumed = m * step;
-                if consumed > n {
+                let rest = if consumed > n {
                     skip = consumed - n;
-                    buf.clear();
+                    Vec::new()
                 } else {
-                    buf.drain(..consumed * cs);
-                }
-                return Some(Rc::new(Chunk { frames: m, data }));
+                    src[consumed * cs..].to_vec()
+                };
+                buf = rest;
+                return Some(Arc::new(Chunk { frames: m, data }));
             }))
         }))
     }
@@ -653,7 +1127,7 @@ impl NdStream {
         &self,
         state_shape: &[usize],
         init: Vec<f64>,
-        f: impl Fn(&mut [f64], &[f64]) + 'static,
+        f: impl Fn(&mut [f64], &[f64]) + Send + Sync + 'static,
     ) -> Result<NdStream> {
         check_cell(state_shape)?;
         if init.len() != size(state_shape) {
@@ -664,7 +1138,7 @@ impl NdStream {
             )));
         }
         let cs = size(&self.cell);
-        let f = Rc::new(f);
+        let f = Arc::new(f);
         Ok(NdStream::new(self.len, state_shape.to_vec(), vec![self.clone()], move |mut its| {
             let mut state = init.clone();
             let f = f.clone();
@@ -674,9 +1148,27 @@ impl NdStream {
                     f(&mut state, &c.data[t * cs..(t + 1) * cs]);
                     data.extend_from_slice(&state);
                 }
-                Rc::new(Chunk { frames: c.frames, data })
+                Arc::new(Chunk { frames: c.frames, data })
             }))
         }))
+    }
+
+    /// Running sum along the stream axis.
+    pub fn cumsum(&self) -> NdStream {
+        let cs = size(&self.cell);
+        NdStream::new(self.len, self.cell.clone(), vec![self.clone()], move |mut its| {
+            let mut total = vec![0.0; cs];
+            Box::new(its.remove(0).map(move |c| {
+                let mut data = Vec::with_capacity(c.data.len());
+                for frame in c.data.chunks(cs) {
+                    for (t, x) in total.iter_mut().zip(frame) {
+                        *t += x;
+                    }
+                    data.extend_from_slice(&total);
+                }
+                Arc::new(Chunk { frames: c.frames, data })
+            }))
+        })
     }
 
     /// The first `n` frames. Never pulls more than `n` from upstream.
@@ -700,7 +1192,7 @@ impl NdStream {
                 }
                 let data = c.data[..remaining * cs].to_vec();
                 let frames = std::mem::take(&mut remaining);
-                Some(Rc::new(Chunk { frames, data }))
+                Some(Arc::new(Chunk { frames, data }))
             }))
         })
     }
@@ -726,7 +1218,7 @@ impl NdStream {
                 }
                 let data = c.data[remaining * cs..].to_vec();
                 let frames = c.frames - std::mem::take(&mut remaining);
-                return Some(Rc::new(Chunk { frames, data }));
+                return Some(Arc::new(Chunk { frames, data }));
             }))
         })
     }
@@ -734,12 +1226,12 @@ impl NdStream {
     // --------------------------------------------------------------- data out
 
     /// Chunks of frames, as they arrive.
-    pub fn chunks(&self) -> impl Iterator<Item = Rc<Chunk>> {
+    pub fn chunks(&self) -> impl Iterator<Item = Arc<Chunk>> + Send {
         self.run()
     }
 
     /// Frames, one at a time, each holding one cell in row-major order.
-    pub fn frames(&self) -> impl Iterator<Item = Vec<f64>> {
+    pub fn frames(&self) -> impl Iterator<Item = Vec<f64>> + Send {
         let cs = size(&self.cell);
         self.run().flat_map(move |c| {
             (0..c.frames).map(move |t| c.data[t * cs..(t + 1) * cs].to_vec()).collect::<Vec<_>>()
@@ -758,7 +1250,11 @@ impl NdStream {
         let mut data = Vec::new();
         for c in self.run() {
             frames += c.frames;
-            data.extend_from_slice(&c.data);
+            if data.is_empty() {
+                data = Arc::try_unwrap(c).map_or_else(|c| c.data.clone(), |c| c.data);
+            } else {
+                data.extend_from_slice(&c.data);
+            }
         }
         let mut shape = vec![frames];
         shape.extend_from_slice(&self.cell);

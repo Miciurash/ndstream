@@ -1,7 +1,6 @@
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
-use ndstream::{Error, Len, NdStream, Result};
+use ndstream::{BinOp, Error, Len, NdStream, Result};
 
 /// Deterministic pseudo-random values in [-1, 1).
 fn noise(n: usize) -> Vec<f64> {
@@ -76,16 +75,16 @@ fn an_endless_axis_cannot_be_collected_or_reduced() {
 
 #[test]
 fn take_never_pulls_more_than_asked() {
-    let pulled = Rc::new(RefCell::new(Vec::new()));
+    let pulled = Arc::new(Mutex::new(Vec::new()));
     let log = pulled.clone();
     let source = (0..).map(move |i| {
-        log.borrow_mut().push(i);
+        log.lock().unwrap().push(i);
         vec![i as f64]
     });
     let s = NdStream::from_frames(&[1], source).unwrap();
     let (_, data) = s.mul(2.0).unwrap().take(3).collect().unwrap();
     assert_eq!(data, vec![0.0, 2.0, 4.0]);
-    assert_eq!(*pulled.borrow(), vec![0, 1, 2]);
+    assert_eq!(*pulled.lock().unwrap(), vec![0, 1, 2]);
 }
 
 #[test]
@@ -172,4 +171,144 @@ fn scan_skip_and_frames() {
     assert_eq!(x.skip(4).take(1).length(), Len::Bounded(1));
     assert_eq!(x.frames().count(), 6);
     assert_eq!(x.map(|v| v * 10.0).frames().last(), Some(vec![60.0]));
+}
+
+#[test]
+fn elementwise_chains_fuse_into_one_kernel() {
+    let x = NdStream::spec(&[3]).unwrap();
+    let y = x.mul(2.0).unwrap().add(1.0).unwrap().sqrt().map(|v| v + 1.0);
+    assert_eq!(y.fused_ops(), 4);
+
+    // A stream used twice is still read once, and both sides fuse.
+    let both = y.sub(&x.abs()).unwrap();
+    assert_eq!(both.fused_ops(), 6);
+
+    // A reduction ends the kernel; elementwise work after it starts a new one.
+    let after = both.sum(1).unwrap().neg();
+    assert_eq!(after.fused_ops(), 1);
+
+    // Broadcasting an input does not stop fusion of what follows.
+    let wide = NdStream::spec(&[2, 3]).unwrap().add(&x).unwrap().mul(3.0).unwrap();
+    assert_eq!(wide.cell_shape(), &[2, 3]);
+    assert_eq!(wide.fused_ops(), 2);
+}
+
+#[test]
+fn fused_and_broadcast_values_are_correct() {
+    let x = NdStream::from_vec(&[2, 3], vec![1., 4., 9., 16., 25., 36.]).unwrap();
+    let y = x.sqrt().mul(2.0).unwrap().sub(&x).unwrap().neg().abs();
+    assert_eq!(y.collect().unwrap().1, vec![1., 0., 3., 8., 15., 24.]);
+
+    let row = NdStream::from_vec(&[2, 1], vec![10., 100.]).unwrap();
+    let z = x.add(&row).unwrap().scalar_op(1000.0, BinOp::Sub);
+    assert_eq!(z.collect().unwrap().1, vec![989., 986., 981., 884., 875., 864.]);
+
+    assert_eq!(x.pow(0.5).unwrap().collect().unwrap().1, vec![1., 2., 3., 4., 5., 6.]);
+    assert_eq!(x.minimum(9.0).unwrap().collect().unwrap().1, vec![1., 4., 9., 9., 9., 9.]);
+    assert_eq!(x.cumsum().collect().unwrap().1, vec![1., 4., 9., 17., 29., 45.]);
+    assert_eq!(x.var(1).unwrap().collect().unwrap().0, vec![2]);
+}
+
+#[test]
+fn nan_propagates_through_min_and_max() {
+    let x = NdStream::from_vec(&[1, 3], vec![1.0, f64::NAN, 3.0]).unwrap();
+    assert!(x.min(1).unwrap().collect().unwrap().1[0].is_nan());
+    assert!(x.max(1).unwrap().collect().unwrap().1[0].is_nan());
+    assert!(x.maximum(2.0).unwrap().collect().unwrap().1[1].is_nan());
+}
+
+#[test]
+fn large_chunks_run_in_parallel_with_the_same_result() {
+    // Big enough to cross the parallel threshold in every operation.
+    let (frames, width) = (40_000, 8);
+    let data = noise(frames * width);
+    let x = NdStream::from_vec(&[frames, width], data.clone()).unwrap();
+
+    let (_, got) = x.mul(3.0).unwrap().add(&x).unwrap().abs().collect().unwrap();
+    let expect: Vec<f64> = data.iter().map(|v| (v * 3.0 + v).abs()).collect();
+    assert_eq!(got, expect);
+
+    let (_, got) = x.sum(1).unwrap().collect().unwrap();
+    let expect: Vec<f64> = data.chunks(width).map(|r| r.iter().sum()).collect();
+    assert_eq!(got, expect);
+
+    let (_, got) = x.lift(1, &[], |v, out| out[0] = v[0] - v[7]).unwrap().collect().unwrap();
+    let expect: Vec<f64> = data.chunks(width).map(|r| r[0] - r[7]).collect();
+    assert_eq!(got, expect);
+
+    let (shape, got) = x.window(4, 1).unwrap().index(1, 3).unwrap().collect().unwrap();
+    assert_eq!(shape, vec![frames - 3, width]);
+    assert_eq!(got, data[3 * width..]);
+
+    let batch = zscore(&NdStream::from_vec(&[frames, 3], data[..frames * 3].to_vec()).unwrap());
+    let rows: Vec<Vec<f64>> = data[..frames * 3].chunks(3).map(<[f64]>::to_vec).collect();
+    let live = zscore(&NdStream::from_frames(&[3], rows.into_iter()).unwrap()).unwrap();
+    assert_close(&live.take(frames - 4).collect().unwrap().1, &batch.unwrap().collect().unwrap().1);
+}
+
+#[test]
+fn streams_can_cross_threads() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<NdStream>();
+
+    let x = NdStream::from_vec(&[4], vec![1., 2., 3., 4.]).unwrap();
+    let doubled = x.mul(2.0).unwrap();
+    let worker = std::thread::spawn(move || doubled.collect().unwrap().1);
+    assert_eq!(worker.join().unwrap(), vec![2., 4., 6., 8.]);
+    assert!(ndstream::threads() >= 1);
+}
+
+mod c_interface {
+    use std::ffi::{c_void, CStr};
+
+    use ndstream::ffi::*;
+
+    struct Feed {
+        chunks: Vec<Vec<f64>>,
+        next: usize,
+    }
+
+    unsafe extern "C" fn feed(ctx: *mut c_void, data: *mut *const f64, frames: *mut usize) -> i32 {
+        let feed = &mut *(ctx as *mut Feed);
+        let Some(chunk) = feed.chunks.get(feed.next) else { return 0 };
+        feed.next += 1;
+        *data = chunk.as_ptr();
+        *frames = chunk.len() / 2;
+        1
+    }
+
+    #[test]
+    fn a_pipeline_built_through_the_c_interface_runs() {
+        let mut source = Feed { chunks: vec![vec![1., 2., 3., 4.], vec![5., 6.]], next: 0 };
+        unsafe {
+            let cell = [2usize];
+            let ctx = &mut source as *mut Feed as *mut c_void;
+            let x = nds_source(cell.as_ptr(), 1, -1, feed, ctx);
+            assert_eq!(nds_length(x), -1);
+            let scaled = nds_binary_scalar(x, 10.0, 2, 0); // x * 10
+            let shifted = nds_binary_scalar(scaled, 1.0, 1, 1); // 1 - x * 10
+            assert_eq!(nds_fused_ops(shifted), 2);
+            let total = nds_reduce(shifted, 1, 0); // sum over the cell axis
+            assert_eq!(nds_cell_rank(total), 0);
+
+            let runner = nds_run(total);
+            let (mut data, mut frames) = (std::ptr::null(), 0usize);
+            let mut out = Vec::new();
+            while nds_next(runner, &mut data, &mut frames) == 1 {
+                out.extend_from_slice(std::slice::from_raw_parts(data, frames));
+            }
+            assert_eq!(out, vec![-28., -68., -108.]);
+
+            // Failures return null and leave a message behind.
+            assert!(nds_reduce(total, 3, 0).is_null());
+            let message = CStr::from_ptr(nds_last_error()).to_str().unwrap();
+            assert!(message.contains("out of range"), "{message}");
+            assert!(nds_unary(total, 99).is_null());
+
+            nds_runner_free(runner);
+            for handle in [x, scaled, shifted, total] {
+                nds_free(handle);
+            }
+        }
+    }
 }
