@@ -8,6 +8,7 @@ version = "0.4.0"
 description = "N-dimensional arrays whose first axis may never end: write numeric logic once, run it on history or a live feed."
 readme = "README.md"
 requires-python = ">=3.10"
+license = "Apache-2.0"
 dependencies = ["numpy>=2.1"]
 keywords = ["array", "stream", "numpy", "rank-polymorphism", "time-series"]
 

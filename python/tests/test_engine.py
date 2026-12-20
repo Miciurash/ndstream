@@ -1,7 +1,7 @@
 """The same behaviour, with pipelines running on the Rust engine.
 
 Skipped unless the engine library is built. It is looked for at
-``NDSTREAM_ENGINE``, then at ``../ndstream-rs/target/release``.
+``NDSTREAM_ENGINE``, then at ``../rust/target/release``.
 """
 
 import os
@@ -26,7 +26,7 @@ def _library() -> str | None:
     prefix = "" if sys.platform == "win32" else "lib"
     guess = (
         pathlib.Path(__file__).resolve().parents[2]
-        / "ndstream-rs"
+        / "rust"
         / "target"
         / "release"
         / f"{prefix}ndstream.{ext}"
@@ -37,7 +37,7 @@ def _library() -> str | None:
 def setUpModule():
     path = _library()
     if path is None:
-        raise unittest.SkipTest("engine library not built (cargo build --release in ndstream-rs)")
+        raise unittest.SkipTest("engine library not built (cargo build --release in ../rust)")
     nd.use_engine(path)
 
 

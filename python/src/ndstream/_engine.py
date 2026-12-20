@@ -8,7 +8,7 @@ keep running on the array backend and exchange chunks with the engine, so
 results do not depend on whether the engine is present.
 
 The library is found through `use_engine(path)` or the `NDSTREAM_ENGINE`
-environment variable. Build it with `cargo build --release` in ndstream-rs.
+environment variable. Build it with `cargo build --release` in the repository's rust/ folder.
 """
 
 from __future__ import annotations
@@ -117,7 +117,7 @@ def use_engine(
         if not path:
             raise FileNotFoundError(
                 "no engine library given: pass a path or set NDSTREAM_ENGINE to the "
-                "ndstream shared library (cargo build --release in ndstream-rs)"
+                "ndstream shared library (cargo build --release in rust/)"
             )
     if not os.path.exists(path):
         raise FileNotFoundError(f"engine library not found: {path}")

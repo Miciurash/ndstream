@@ -4,7 +4,7 @@ N-dimensional arrays whose first axis may never end. Write numeric logic once
 and run it on stored history or on a live feed, with shape errors caught before
 any data flows.
 
-Status: early prototype (0.4.0). Not published to PyPI. No license chosen yet.
+Status: early prototype (0.4.0). Not published to PyPI. Apache-2.0.
 
 ## The idea
 
@@ -106,11 +106,11 @@ operations into a single pass and splits large chunks across threads. The
 engine is off until you load it.
 
 ```bash
-cargo build --release --manifest-path ../ndstream-rs/Cargo.toml
+cargo build --release --manifest-path ../rust/Cargo.toml
 ```
 
 ```python
-nd.use_engine("../ndstream-rs/target/release/libndstream.dylib")   # or set NDSTREAM_ENGINE
+nd.use_engine("../rust/target/release/libndstream.dylib")   # or set NDSTREAM_ENGINE
 nd.engine_info()      # {'path': ..., 'threads': 10}
 nd.use_engine(False)  # back to NumPy
 ```

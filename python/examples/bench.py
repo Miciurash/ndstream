@@ -1,7 +1,7 @@
 """Time the same pipelines on NumPy and on the Rust engine.
 
-    cargo build --release            (in ndstream-rs)
-    PYTHONPATH=src python3 examples/bench.py ../ndstream-rs/target/release/libndstream.dylib
+    cargo build --release            (in ../rust)
+    PYTHONPATH=src python3 examples/bench.py ../rust/target/release/libndstream.dylib
 """
 
 import sys

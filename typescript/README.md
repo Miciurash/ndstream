@@ -4,8 +4,8 @@ N-dimensional arrays whose first axis may never end. Write numeric logic once
 and run it on stored history or on a live feed, with shape errors caught by the
 type checker before anything runs.
 
-Status: early prototype (0.2.0). Not published to npm (`"private": true`). No
-license chosen yet. No runtime dependencies.
+Status: early prototype (0.2.0). Not published to npm (`"private": true`).
+Apache-2.0. No runtime dependencies.
 
 ## The idea
 

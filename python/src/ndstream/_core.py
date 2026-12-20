@@ -106,7 +106,7 @@ def _dtype(xp: Any, dtype: Any) -> Any:
     return {float: xp.float64, int: xp.int64, bool: xp.bool}.get(dtype, dtype)
 
 
-# Operation codes shared with the Rust engine (see ndstream-rs/src/ffi.rs).
+# Operation codes shared with the Rust engine (see rust/src/ffi.rs).
 _UNARY = {"neg": 0, "abs": 1, "sqrt": 2, "exp": 3, "log": 4}
 _BINARY = {"add": 0, "sub": 1, "mul": 2, "truediv": 3, "pow": 4, "minimum": 5, "maximum": 6}
 _REDUCE = {"sum": 0, "mean": 1, "std": 2, "var": 3, "min": 4, "max": 5}

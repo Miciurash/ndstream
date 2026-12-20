@@ -4,8 +4,8 @@ The engine for ndstream: N-dimensional arrays whose first axis may never end.
 Write numeric logic once and run it on stored history or on a live feed, with
 shape errors returned before any data flows.
 
-Status: early prototype (0.3.0). Not published to crates.io. No license chosen
-yet. No dependencies beyond `std`.
+Status: early prototype (0.3.0). Not published to crates.io. Apache-2.0.
+No dependencies beyond `std`.
 
 ## The idea
 

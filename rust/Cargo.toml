@@ -4,6 +4,8 @@ version = "0.3.0"
 edition = "2021"
 description = "N-dimensional arrays whose first axis may never end: write numeric logic once, run it on history or a live feed."
 readme = "README.md"
+license = "Apache-2.0"
+repository = "https://github.com/Miciurash/ndstream"
 keywords = ["array", "stream", "rank-polymorphism", "time-series"]
 categories = ["science", "mathematics"]
 
