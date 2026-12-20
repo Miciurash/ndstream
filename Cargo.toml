@@ -1,0 +1,10 @@
+[package]
+name = "ndstream"
+version = "0.1.0"
+edition = "2021"
+description = "N-dimensional arrays whose first axis may never end: write numeric logic once, run it on history or a live feed."
+readme = "README.md"
+keywords = ["array", "stream", "rank-polymorphism", "time-series"]
+categories = ["science", "mathematics"]
+
+[dependencies]
