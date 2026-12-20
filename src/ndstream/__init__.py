@@ -5,6 +5,7 @@ Write numeric logic once and run it on stored history or on a live feed.
 
 from ._core import (
     UNBOUNDED,
+    Explanation,
     NdStream,
     ShapeError,
     UnboundedError,
@@ -12,6 +13,7 @@ from ._core import (
     apply,
     array,
     exp,
+    explain,
     lift,
     log,
     maximum,
@@ -21,9 +23,9 @@ from ._core import (
     stream,
     where,
 )
-from ._engine import engine_info, use_engine
+from ._engine import EngineFallbackWarning, engine_info, use_engine
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "UNBOUNDED",
@@ -44,4 +46,7 @@ __all__ = [
     "where",
     "use_engine",
     "engine_info",
+    "explain",
+    "Explanation",
+    "EngineFallbackWarning",
 ]

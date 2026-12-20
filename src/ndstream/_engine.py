@@ -1,10 +1,11 @@
 """Optional Rust engine for ndstream.
 
-When the engine is loaded, a pipeline made only of operations the engine knows
-(float64 arithmetic, reductions, windows, take/skip, cumsum) is handed to the
-`ndstream` Rust library, which fuses elementwise chains into one pass and runs
-large chunks on several threads. Anything else keeps running on the array
-backend, so results do not depend on whether the engine is present.
+When the engine is loaded, every stretch of a pipeline made of operations the
+engine knows (float64 arithmetic, reductions, windows, take/skip, cumsum) is
+handed to the `ndstream` Rust library, which fuses elementwise chains into one
+pass and runs large chunks on several threads. Steps the engine does not know
+keep running on the array backend and exchange chunks with the engine, so
+results do not depend on whether the engine is present.
 
 The library is found through `use_engine(path)` or the `NDSTREAM_ENGINE`
 environment variable. Build it with `cargo build --release` in ndstream-rs.
@@ -32,14 +33,25 @@ from typing import Any, Iterator
 
 import numpy as np
 
-__all__ = ["use_engine", "engine_info", "enabled", "run"]
+__all__ = ["use_engine", "engine_info", "enabled", "Session", "EngineFallbackWarning"]
+
+
+class EngineFallbackWarning(UserWarning):
+    """Part of a pipeline ran on the array backend although the engine is on."""
+
+
 
 _SOURCE_FN = CFUNCTYPE(c_int, c_void_p, POINTER(POINTER(c_double)), POINTER(c_size_t))
 
 _lib: Any = None
 _path: str | None = None
-#: Number of pipelines the engine has run; lets tests confirm it was used.
+#: Number of engine sessions started; lets tests confirm the engine was used.
 stats = {"runs": 0}
+#: A stretch of engine operations shorter than this stays on the array backend:
+#: moving chunks into and out of the engine costs more than so few steps save.
+min_steps = 2
+#: Whether to warn when a step falls back to the array backend.
+warn_on_fallback = False
 
 
 def _load(path: str) -> Any:
@@ -61,6 +73,7 @@ def _load(path: str) -> Any:
         "nds_skip": ([handle, c_size_t], handle),
         "nds_cumsum": ([handle], handle),
         "nds_run": ([handle], handle),
+        "nds_run_many": ([POINTER(handle), c_size_t, POINTER(handle)], None),
         "nds_next": ([handle, POINTER(POINTER(c_double)), POINTER(c_size_t)], c_int),
         "nds_runner_free": ([handle], None),
     }
@@ -71,15 +84,31 @@ def _load(path: str) -> Any:
     return lib
 
 
-def use_engine(path: str | bool | None = None) -> bool:
+def use_engine(
+    path: str | bool | None = None,
+    *,
+    warn: bool | None = None,
+    min_steps: int | None = None,
+) -> bool:
     """Turn the Rust engine on or off.
 
     ``use_engine(path)`` loads the shared library at ``path``.
     ``use_engine()`` loads the one named by ``NDSTREAM_ENGINE``.
     ``use_engine(False)`` goes back to the array backend.
     Returns whether the engine is now on.
+
+    ``warn=True`` emits an ``EngineFallbackWarning`` whenever a step of a
+    pipeline runs on the array backend instead. ``min_steps`` sets how many
+    consecutive engine operations a stretch needs before it is moved to the
+    engine (default 2).
     """
-    global _lib, _path
+    global _lib, _path, warn_on_fallback
+    if warn is not None:
+        warn_on_fallback = bool(warn)
+    if min_steps is not None:
+        if min_steps < 1:
+            raise ValueError("min_steps must be at least 1")
+        globals()["min_steps"] = int(min_steps)
     if path is False:
         _lib, _path = None, None
         return False
@@ -111,8 +140,11 @@ def fused_ops(root: Any) -> int:
     """Number of elementwise steps the engine fused into ``root``'s kernel."""
     lib = _require()
     handles: dict[int, int] = {}
+    session = Session.__new__(Session)
+    session._lib, session._keep, session._errors, session._runners = lib, [], [], {}
     try:
-        return int(lib.nds_fused_ops(_build(lib, root, handles, [], [])))
+        h = session._build(root, handles, lambda n: n._plan is not None, lambda n: iter(()))  # never pulled
+        return int(lib.nds_fused_ops(h))
     finally:
         for h in handles.values():
             lib.nds_free(h)
@@ -124,109 +156,147 @@ def _require() -> Any:
     return _lib
 
 
-def _source(lib: Any, node: Any, keep: list, errors: list) -> int:
-    chunks = node._make([])
-    state: dict[str, Any] = {}
+class Session:
+    """One stretch of a pipeline running on the engine.
 
-    def produce(_ctx, data_pp, frames_p):
+    ``outputs`` are the nodes whose chunks the rest of the pipeline needs.
+    ``is_engine(node)`` says whether a node belongs to the engine; any other
+    node the stretch depends on is fed in from ``host_iter(node)``, an iterator
+    of NumPy chunks. Outputs are evaluated together, so whatever they share is
+    computed once.
+    """
+
+    def __init__(self, outputs: list, is_engine: Any, host_iter: Any) -> None:
+        self._lib = lib = _require()
+        self._keep: list = []
+        self._errors: list = []
+        self._runners: dict[int, int] = {}
+        handles: dict[int, int] = {}
         try:
-            while True:
-                chunk = next(chunks)
-                if chunk.shape[0]:
-                    break
-            arr = np.ascontiguousarray(chunk, dtype=np.float64)
-            state["current"] = arr  # keep alive until the engine has copied it
-            data_pp[0] = arr.ctypes.data_as(POINTER(c_double))
-            frames_p[0] = arr.shape[0]
-            return 1
-        except StopIteration:
-            return 0
-        except BaseException as exc:  # re-raised by run() on the Python side
-            errors.append(exc)
-            return 0
+            roots = [self._build(n, handles, is_engine, host_iter) for n in outputs]
+            array = c_void_p * len(roots)
+            runners = array()
+            lib.nds_run_many(array(*roots), len(roots), runners)
+            self._runners = {id(n): runners[i] for i, n in enumerate(outputs)}
+        finally:
+            # Runners keep what they need alive; the handles were only for building.
+            for h in handles.values():
+                lib.nds_free(h)
+        stats["runs"] += 1
 
-    callback = _SOURCE_FN(produce)
-    keep.append((callback, state))
-    cell = (c_size_t * len(node.cell_shape))(*node.cell_shape)
-    length = node.length if node.bounded else -1
-    return lib.nds_source(cell, len(node.cell_shape), length, callback, None)
+    def _source(self, node: Any, host_iter: Any) -> int:
+        state: dict[str, Any] = {}
+        errors = self._errors
 
+        def produce(_ctx, data_pp, frames_p):
+            try:
+                # Opened on the first pull, not while the session is being
+                # built: the backend step may itself read from this session.
+                if "chunks" not in state:
+                    state["chunks"] = host_iter(node)
+                chunks = state["chunks"]
+                while True:
+                    chunk = next(chunks)
+                    if chunk.shape[0]:
+                        break
+                arr = np.ascontiguousarray(chunk, dtype=np.float64)
+                state["current"] = arr  # keep alive until the engine has copied it
+                data_pp[0] = arr.ctypes.data_as(POINTER(c_double))
+                frames_p[0] = arr.shape[0]
+                return 1
+            except StopIteration:
+                return 0
+            except BaseException as exc:  # re-raised on the Python side
+                errors.append(exc)
+                return 0
 
-def _build(lib: Any, node: Any, handles: dict, keep: list, errors: list) -> int:
-    if id(node) in handles:
-        return handles[id(node)]
+        callback = _SOURCE_FN(produce)
+        self._keep.append((callback, state))
+        cell = (c_size_t * len(node.cell_shape))(*node.cell_shape)
+        length = node.length if node.bounded else -1
+        return self._lib.nds_source(cell, len(node.cell_shape), length, callback, None)
 
-    def parent(n: Any) -> int:
-        return _build(lib, n, handles, keep, errors)
+    def _build(self, node: Any, handles: dict, is_engine: Any, host_iter: Any) -> int:
+        if id(node) in handles:
+            return handles[id(node)]
+        lib = self._lib
 
-    kind, *args = node._plan
-    if kind == "source":
-        h = _source(lib, node, keep, errors)
-    elif kind == "unary":
-        code, a = args
-        h = lib.nds_unary(parent(a), code)
-    elif kind == "binary":
-        code, a, b = args
-        h = lib.nds_binary(parent(a), parent(b), code)
-    elif kind == "scalar":
-        code, a, value, scalar_left = args
-        h = lib.nds_binary_scalar(parent(a), value, code, scalar_left)
-    elif kind == "reduce":
-        code, a, axis = args
-        h = lib.nds_reduce(parent(a), axis, code)
-    elif kind == "index":
-        a, axis, i = args
-        h = lib.nds_index(parent(a), axis, i)
-    elif kind == "window":
-        a, size, step = args
-        h = lib.nds_window(parent(a), size, step)
-    elif kind == "take":
-        a, n = args
-        h = lib.nds_take(parent(a), n)
-    elif kind == "skip":
-        a, n = args
-        h = lib.nds_skip(parent(a), n)
-    elif kind == "cumsum":
-        (a,) = args
-        h = lib.nds_cumsum(parent(a))
-    else:  # pragma: no cover
-        raise RuntimeError(f"unknown engine plan {kind!r}")
-    if not h:
-        raise RuntimeError(f"engine: {lib.nds_last_error().decode()}")
-    handles[id(node)] = h
-    return h
+        def parent(n: Any) -> int:
+            return self._build(n, handles, is_engine, host_iter)
 
+        if not is_engine(node):
+            h = self._source(node, host_iter)
+        else:
+            kind, *args = node._plan
+            if kind == "unary":
+                code, a = args
+                h = lib.nds_unary(parent(a), code)
+            elif kind == "binary":
+                code, a, b = args
+                h = lib.nds_binary(parent(a), parent(b), code)
+            elif kind == "scalar":
+                code, a, value, scalar_left = args
+                h = lib.nds_binary_scalar(parent(a), value, code, scalar_left)
+            elif kind == "reduce":
+                code, a, axis = args
+                h = lib.nds_reduce(parent(a), axis, code)
+            elif kind == "index":
+                a, axis, i = args
+                h = lib.nds_index(parent(a), axis, i)
+            elif kind == "window":
+                a, size, step = args
+                h = lib.nds_window(parent(a), size, step)
+            elif kind == "take":
+                a, n = args
+                h = lib.nds_take(parent(a), n)
+            elif kind == "skip":
+                a, n = args
+                h = lib.nds_skip(parent(a), n)
+            elif kind == "cumsum":
+                (a,) = args
+                h = lib.nds_cumsum(parent(a))
+            else:  # pragma: no cover
+                raise RuntimeError(f"unknown engine plan {kind!r}")
+        if not h:
+            raise RuntimeError(f"engine: {lib.nds_last_error().decode()}")
+        handles[id(node)] = h
+        return h
 
-def run(root: Any) -> Iterator[np.ndarray]:
-    """Evaluate ``root`` on the engine, yielding NumPy chunks."""
-    lib = _require()
-    handles: dict[int, int] = {}
-    keep: list = []
-    errors: list = []
-    runner = None
-    cell = root.cell_shape
-    per_frame = math.prod(cell)
-    stats["runs"] += 1
-    try:
-        runner = lib.nds_run(_build(lib, root, handles, keep, errors))
-        data = POINTER(c_double)()
-        frames = c_size_t()
-        while True:
-            status = lib.nds_next(runner, byref(data), byref(frames))
-            if errors:
-                raise errors[0]
-            if status == 0:
-                return
-            if status < 0:
-                raise RuntimeError(f"engine: {lib.nds_last_error().decode()}")
-            k = frames.value
-            flat = np.ctypeslib.as_array(data, shape=(k * per_frame,))
-            yield flat.reshape((k, *cell)).copy()
-    finally:
+    def iterator(self, node: Any) -> Iterator[np.ndarray]:
+        """Chunks of one of this session's outputs."""
+        lib = self._lib
+        key = id(node)
+        cell = node.cell_shape
+        per_frame = math.prod(cell)
+
+        def chunks():
+            try:
+                data = POINTER(c_double)()
+                frames = c_size_t()
+                while True:
+                    status = lib.nds_next(self._runners[key], byref(data), byref(frames))
+                    if self._errors:
+                        raise self._errors[0]
+                    if status == 0:
+                        return
+                    if status < 0:
+                        raise RuntimeError(f"engine: {lib.nds_last_error().decode()}")
+                    k = frames.value
+                    flat = np.ctypeslib.as_array(data, shape=(k * per_frame,))
+                    yield flat.reshape((k, *cell)).copy()
+            finally:
+                self._release(key)
+
+        return chunks()
+
+    def _release(self, key: int) -> None:
+        runner = self._runners.pop(key, None)
         if runner:
-            lib.nds_runner_free(runner)
-        for h in handles.values():
-            lib.nds_free(h)
+            self._lib.nds_runner_free(runner)
+
+    def __del__(self) -> None:
+        for key in list(getattr(self, "_runners", {})):
+            self._release(key)
 
 
 def _autoload() -> None:

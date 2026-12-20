@@ -18,9 +18,10 @@ Chunks can be NumPy arrays or arrays of any library that follows the Python
 array API standard (JAX, CuPy, ...). Operations go through the array's own
 namespace, so data stays in the library, and on the device, it came from.
 
-A float64 NumPy pipeline built only from operations the Rust engine knows also
-carries a *plan*; when the engine is loaded such a pipeline runs there instead
-(see ``_engine``).
+Every step the Rust engine knows how to do on float64 NumPy data also carries
+a *plan*. When the engine is loaded, each stretch of planned steps runs there
+and the remaining steps run on the array backend, exchanging chunks with the
+engine (see ``_layout`` and ``_engine``). ``explain`` reports the split.
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ from __future__ import annotations
 import itertools
 import math
 import operator
+import warnings
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator, Sequence, Union
 
 import numpy as np
@@ -45,6 +48,8 @@ __all__ = [
     "spec",
     "apply",
     "lift",
+    "explain",
+    "Explanation",
 ]
 
 
@@ -105,11 +110,17 @@ _UNARY = {"neg": 0, "abs": 1, "sqrt": 2, "exp": 3, "log": 4}
 _BINARY = {"add": 0, "sub": 1, "mul": 2, "truediv": 3, "pow": 4, "minimum": 5, "maximum": 6}
 _REDUCE = {"sum": 0, "mean": 1, "std": 2, "var": 3, "min": 4, "max": 5}
 
+# Why a step has no engine plan.
+_NOT_ENGINE_OP = "not an engine operation"
+_NOT_FLOAT64 = "its data is not float64 NumPy data"
+
 
 class NdStream:
     """An N-dimensional array whose first axis is a bounded or unbounded stream."""
 
-    __slots__ = ("length", "cell_shape", "dtype", "xp", "_parents", "_make", "_label", "_plan")
+    __slots__ = (
+        "length", "cell_shape", "dtype", "xp", "_parents", "_make", "_label", "_plan", "_why",
+    )
     __array_ufunc__ = None  # make `ndarray <op> NdStream` defer to NdStream
     __hash__ = object.__hash__
 
@@ -123,6 +134,7 @@ class NdStream:
         label: str,
         xp: Any = None,
         plan: tuple | None = None,
+        why: str | None = None,
     ) -> None:
         self.length = length
         self.cell_shape = tuple(int(d) for d in cell_shape)
@@ -132,6 +144,8 @@ class NdStream:
         self._label = label
         self.xp = xp if xp is not None else (parents[0].xp if parents else np)
         self._plan = plan
+        # Sources are not steps, so they carry neither a plan nor a reason.
+        self._why = None if plan is not None or not parents else (why or _NOT_ENGINE_OP)
 
     # ------------------------------------------------------------------ shape
 
@@ -158,11 +172,12 @@ class NdStream:
     def __bool__(self) -> bool:
         raise TypeError("the truth value of an NdStream is ambiguous")
 
-    def _derive(self, length, cell_shape, dtype, make, label, plan=None) -> "NdStream":
+    def _derive(self, length, cell_shape, dtype, make, label, plan=None, why=None) -> "NdStream":
         """A node computed from this one alone."""
-        if plan is not None and not (self._plan is not None and _is_float64(self.xp, dtype)):
-            plan = None
-        return NdStream(length, cell_shape, dtype, [self], make, label, self.xp, plan)
+        float64 = _is_float64(self.xp, self.dtype) and _is_float64(self.xp, dtype)
+        if plan is not None and not float64:
+            plan, why = None, _NOT_FLOAT64
+        return NdStream(length, cell_shape, dtype, [self], make, label, self.xp, plan, why)
 
     def _ones(self, *lead: int) -> Any:
         return self.xp.ones((*lead, *self.cell_shape), dtype=self.dtype)
@@ -363,7 +378,8 @@ class NdStream:
             for chunk in its[0]:
                 yield chunk[full]
 
-        return self._derive(self.length, probe.shape[1:], self.dtype, make, "getitem", plan)
+        why = "only a single position along one axis, like x[:, i], is an engine operation"
+        return self._derive(self.length, probe.shape[1:], self.dtype, make, "getitem", plan, why)
 
     def _reduce(self, label: str, axis: Any) -> Any:
         fn = getattr(self.xp, label)
@@ -382,7 +398,8 @@ class NdStream:
                 yield fn(chunk, axis=axes)
 
         plan = ("reduce", _REDUCE[label], self, axes[0]) if len(axes) == 1 else None
-        return self._derive(self.length, probe.shape[1:], probe.dtype, make, label, plan)
+        why = "it reduces more than one axis at once"
+        return self._derive(self.length, probe.shape[1:], probe.dtype, make, label, plan, why)
 
     def sum(self, axis: Any) -> Any:
         return self._reduce("sum", axis)
@@ -431,8 +448,7 @@ def array(data: Any, dtype: Any = None) -> NdStream:
         if arr.shape[0]:
             yield arr
 
-    plan = ("source",) if _is_float64(xp, arr.dtype) else None
-    return NdStream(arr.shape[0], arr.shape[1:], arr.dtype, [], make, "array", xp, plan)
+    return NdStream(arr.shape[0], arr.shape[1:], arr.dtype, [], make, "array", xp)
 
 
 def stream(
@@ -463,8 +479,7 @@ def stream(
                 )
             yield xp.expand_dims(arr, axis=0)
 
-    plan = ("source",) if _is_float64(xp, dt) else None
-    return NdStream(length, cell, dt, [], make, "stream", xp, plan)
+    return NdStream(length, cell, dt, [], make, "stream", xp)
 
 
 def spec(
@@ -479,38 +494,194 @@ def spec(
         raise RuntimeError("a spec() stream carries no data; it exists only for shape checks")
         yield  # pragma: no cover
 
-    dt = _dtype(xp, dtype)
-    plan = ("source",) if _is_float64(xp, dt) else None
-    return NdStream(length, cell_shape, dt, [], make, "spec", xp, plan)
+    return NdStream(length, cell_shape, _dtype(xp, dtype), [], make, "spec", xp)
 
 
 # ------------------------------------------------------------------ evaluation
 
 
+def _layout(root: NdStream, engine_on: bool) -> tuple[list[NdStream], dict[int, int], set[int]]:
+    """Decide which steps of a pipeline run on the engine.
+
+    Returns the nodes in evaluation order, a map from each engine node to the
+    number of its *stretch* (a connected group of engine nodes), and the nodes
+    that could run on the engine but sit in a stretch too short to be worth it.
+    """
+    order: list[NdStream] = []
+    seen: set[int] = set()
+
+    def walk(node: NdStream) -> None:
+        if id(node) in seen:
+            return
+        seen.add(id(node))
+        for parent in node._parents:
+            walk(parent)
+        order.append(node)
+
+    walk(root)
+    if not engine_on:
+        return order, {}, set()
+
+    # Parents come first in `order`, so a node joins the stretch of its planned
+    # parents, merging stretches that it connects.
+    stretch: dict[int, int] = {}
+    merged: dict[int, int] = {}
+
+    def find(r: int) -> int:
+        while merged[r] != r:
+            merged[r] = merged[merged[r]]
+            r = merged[r]
+        return r
+
+    for node in order:
+        if node._plan is None:
+            continue
+        mine = merged[id(node)] = id(node)
+        stretch[id(node)] = mine
+        for parent in node._parents:
+            if id(parent) in stretch:
+                merged[find(stretch[id(parent)])] = mine
+    stretch = {key: find(r) for key, r in stretch.items()}
+
+    sizes: dict[int, int] = {}
+    for r in stretch.values():
+        sizes[r] = sizes.get(r, 0) + 1
+    small = {key for key, r in stretch.items() if sizes[r] < _engine.min_steps}
+    return order, {key: r for key, r in stretch.items() if key not in small}, small
+
+
 def _run(root: NdStream) -> Iterator[Any]:
-    """Build one iterator for ``root``, sharing nodes that are used more than once."""
-    if root._plan is not None and _engine.enabled():
-        return _engine.run(root)
+    """Build one iterator for ``root``, sharing nodes that are used more than once.
 
-    consumers: dict[int, int] = {}
+    With the engine on, each stretch of engine steps becomes one engine session.
+    The array backend feeds it the chunks it needs and reads its outputs back,
+    so a step the engine cannot do only keeps *that step* on the array backend.
+    """
+    order, stretch, small = _layout(root, _engine.enabled())
+    if _engine.enabled() and _engine.warn_on_fallback:
+        _warn_fallback(order, stretch, small)
 
-    def count(node: NdStream) -> None:
-        consumers[id(node)] = consumers.get(id(node), 0) + 1
-        if consumers[id(node)] == 1:
+    # Count who reads each node. A whole stretch counts as one reader of each
+    # backend node it is fed from, and only the backend reads a stretch's outputs.
+    readers: dict[int, int] = {}
+    outputs: dict[int, list[NdStream]] = {}
+    fed: set[tuple[int, int]] = set()
+    walked: set[int] = set()
+
+    def walk_stretch(node: NdStream) -> None:
+        if id(node) in walked:
+            return
+        walked.add(id(node))
+        for parent in node._parents:
+            if id(parent) in stretch:
+                walk_stretch(parent)
+            elif (stretch[id(node)], id(parent)) not in fed:
+                fed.add((stretch[id(node)], id(parent)))
+                need(parent)
+
+    def need(node: NdStream) -> None:
+        readers[id(node)] = readers.get(id(node), 0) + 1
+        if readers[id(node)] > 1:
+            return
+        if id(node) in stretch:
+            outputs.setdefault(stretch[id(node)], []).append(node)
+            walk_stretch(node)
+        else:
             for parent in node._parents:
-                count(parent)
+                need(parent)
 
-    count(root)
+    need(root)
     pool: dict[int, list[Iterator[Any]]] = {}
+    sessions: dict[int, Any] = {}
 
     def get(node: NdStream) -> Iterator[Any]:
         if id(node) not in pool:
-            it = node._make([get(p) for p in node._parents])
-            n = consumers[id(node)]
+            if id(node) in stretch:
+                r = stretch[id(node)]
+                if r not in sessions:
+                    sessions[r] = _engine.Session(outputs[r], lambda n: id(n) in stretch, get)
+                it = sessions[r].iterator(node)
+            else:
+                it = node._make([get(p) for p in node._parents])
+            n = readers[id(node)]
             pool[id(node)] = list(itertools.tee(it, n)) if n > 1 else [it]
         return pool[id(node)].pop()
 
     return get(root)
+
+
+def _step_name(node: NdStream) -> str:
+    return f"{node._label} -> {_fmt(node.shape)}"
+
+
+def _host_reason(node: NdStream, small: set[int]) -> str:
+    if id(node) in small:
+        return (
+            "the engine could run it, but the stretch it is in has fewer than "
+            f"{_engine.min_steps} steps, too few to be worth moving"
+        )
+    return node._why or _NOT_ENGINE_OP
+
+
+def _warn_fallback(order: list[NdStream], stretch: dict[int, int], small: set[int]) -> None:
+    host = [n for n in order if n._parents and id(n) not in stretch]
+    if host:
+        listed = "; ".join(f"{_step_name(n)} ({_host_reason(n, small)})" for n in host)
+        warnings.warn(
+            f"{len(host)} step(s) of this pipeline run on the array backend, not the "
+            f"engine: {listed}",
+            _engine.EngineFallbackWarning,
+            stacklevel=4,
+        )
+
+
+@dataclass
+class Explanation:
+    """Where each step of a pipeline runs. ``print`` it for a readable report."""
+
+    #: Whether the engine is loaded. If not, everything runs on the array
+    #: backend and the rest of this report says what would happen if it were.
+    engine_loaded: bool
+    #: "engine": every step is on the engine. "mixed": some are. "backend": none.
+    mode: str
+    #: Steps the engine runs, in evaluation order.
+    engine_steps: list[str] = field(default_factory=list)
+    #: Steps the array backend runs, each with the reason.
+    backend_steps: list[tuple[str, str]] = field(default_factory=list)
+    #: Number of separate engine sessions the pipeline is split into.
+    stretches: int = 0
+
+    def __str__(self) -> str:
+        total = len(self.engine_steps) + len(self.backend_steps)
+        lines = []
+        if not self.engine_loaded:
+            lines.append("The engine is not loaded, so every step runs on the array backend.")
+            lines.append("If it were loaded:")
+        lines.append(
+            f"{len(self.engine_steps)} of {total} steps on the engine "
+            f"({self.stretches} stretch{'es' if self.stretches != 1 else ''}), "
+            f"{len(self.backend_steps)} on the array backend."
+        )
+        for name in self.engine_steps:
+            lines.append(f"  engine   {name}")
+        for name, reason in self.backend_steps:
+            lines.append(f"  backend  {name}: {reason}")
+        return "\n".join(lines)
+
+
+def explain(stream: NdStream) -> Explanation:
+    """Report which steps of ``stream``'s pipeline run on the Rust engine.
+
+    Nothing is evaluated. Works whether or not the engine is loaded.
+    """
+    order, stretch, small = _layout(stream, True)
+    steps = [n for n in order if n._parents]
+    on_engine = [_step_name(n) for n in steps if id(n) in stretch]
+    on_backend = [(_step_name(n), _host_reason(n, small)) for n in steps if id(n) not in stretch]
+    mode = "backend" if not on_engine else ("mixed" if on_backend else "engine")
+    return Explanation(
+        _engine.enabled(), mode, on_engine, on_backend, len(set(stretch.values()))
+    )
 
 
 def _aligned(its: list[Iterator[Any]]) -> Iterator[tuple]:
@@ -634,26 +805,26 @@ def _elementwise(label: str, fn: Callable[..., Any], *args: Any) -> NdStream:
         for chunks in _aligned(its):
             yield run(chunks)
 
-    plan = _elementwise_plan(label, ops, is_stream, xp, probe.dtype)
-    return NdStream(length, cell, probe.dtype, streams, make, label, xp, plan)
+    plan, why = _elementwise_plan(label, ops, is_stream, xp, probe.dtype)
+    return NdStream(length, cell, probe.dtype, streams, make, label, xp, plan, why)
 
 
-def _elementwise_plan(label, ops, is_stream, xp, dtype) -> tuple | None:
+def _elementwise_plan(label, ops, is_stream, xp, dtype) -> tuple:
+    """The engine plan for an elementwise step, or the reason there is none."""
     streams = [o for o, s in zip(ops, is_stream) if s]
-    if not _is_float64(xp, dtype) or any(
-        s._plan is None or not _is_float64(xp, s.dtype) for s in streams
-    ):
-        return None
+    if not _is_float64(xp, dtype) or not all(_is_float64(xp, s.dtype) for s in streams):
+        return None, _NOT_FLOAT64
     if label in _UNARY and len(ops) == 1:
-        return ("unary", _UNARY[label], ops[0])
+        return ("unary", _UNARY[label], ops[0]), None
     if label in _BINARY and len(ops) == 2:
         a, b = ops
         if all(is_stream):
-            return ("binary", _BINARY[label], a, b)
+            return ("binary", _BINARY[label], a, b), None
         scalar = _real_scalar(b if is_stream[0] else a)
         if scalar is not None:
-            return ("scalar", _BINARY[label], streams[0], scalar, 0 if is_stream[0] else 1)
-    return None
+            return ("scalar", _BINARY[label], streams[0], scalar, 0 if is_stream[0] else 1), None
+        return None, "one operand is an array constant, and the engine only takes plain numbers"
+    return None, _NOT_ENGINE_OP
 
 
 def apply(fn: Callable[..., Any], *args: Any) -> NdStream:

@@ -4,7 +4,7 @@ N-dimensional arrays whose first axis may never end. Write numeric logic once
 and run it on stored history or on a live feed, with shape errors caught before
 any data flows.
 
-Status: early prototype (0.2.0). Not published to PyPI. No license chosen yet.
+Status: early prototype (0.3.0). Not published to PyPI. No license chosen yet.
 
 ## The idea
 
@@ -62,9 +62,10 @@ jax.grad(lambda k: jnp.sum((nd.array(x) * k).sum(axis=1).collect()))(2.0)
 
 ## Rust engine
 
-A pipeline of float64 NumPy data that uses only engine operations runs on the
-`ndstream` Rust crate instead. The engine fuses chains of elementwise
-operations into a single pass and splits large chunks across threads.
+With the engine loaded, every stretch of engine operations on float64 NumPy
+data runs on the `ndstream` Rust crate, which fuses chains of elementwise
+operations into a single pass and splits large chunks across threads. The
+engine is off until you load it.
 
 ```bash
 cargo build --release --manifest-path ../ndstream-rs/Cargo.toml
@@ -79,20 +80,57 @@ nd.use_engine(False)  # back to NumPy
 - **Engine operations:** `+ - * / **`, `abs`, negation, `nd.sqrt/exp/log`,
   `nd.minimum/maximum`, single-axis `sum/mean/std/var/min/max`, `x[:, i]`,
   `window`, `take`, `skip`, `cumsum`, with streams or plain numbers as operands.
-- **Everything else stays on NumPy:** `lift`, `scan`, `nd.where`, comparisons,
-  slices inside a frame, array constants, and any non-float64 data. A pipeline
-  that contains one of these runs entirely on NumPy.
+- **Everything else runs on NumPy, one step at a time:** `lift`, `scan`,
+  `nd.where`, comparisons, slices inside a frame, array constants, and steps
+  on non-float64 data. Such a step keeps only itself off the engine: the
+  engine stretches before and after it still run in Rust, and the two sides
+  pass chunks to each other. A single-pass source read by both is read once.
+- **Short stretches stay on NumPy.** Moving chunks into and out of the engine
+  costs a copy each way, so a stretch of fewer than 2 engine steps is left
+  where it is. Change that with `nd.use_engine(path, min_steps=n)`.
 - **Results agree** with the NumPy path to within floating-point rounding; the
   test suite runs every behaviour test on both.
 
-Measured on a 10-core Apple Silicon laptop with `examples/bench.py` (best of 5):
+### Seeing where a pipeline runs
 
-| Pipeline | NumPy | Engine | Speedup |
-|---|---|---|---|
-| Elementwise chain, 4M x 8 | 183 ms | 47 ms | 3.9x |
-| Row reductions, 4M x 8 | 111 ms | 29 ms | 3.8x |
-| Rolling z-score, 1M x 8 | 259 ms | 75 ms | 3.5x |
-| Rolling z-score, live, 20k frames x 8 | 553 ms | 157 ms | 3.5x |
+```python
+print(nd.explain(pipeline))
+# 15 of 16 steps on the engine (2 stretches), 1 on the array backend.
+#   engine   mul -> (∞, 8)
+#   ...
+#   backend  lift -> (∞, 8): not an engine operation
+```
+
+- `nd.explain(stream)` evaluates nothing and works with or without the engine
+  loaded. The result has `mode` (`"engine"`, `"mixed"` or `"backend"`),
+  `engine_steps`, `backend_steps` with a reason for each, and `stretches`.
+- `nd.use_engine(path, warn=True)` emits an `EngineFallbackWarning` naming
+  every step that ran on NumPy, each time such a pipeline runs.
+
+### Measured speed
+
+On a 10-core Apple Silicon laptop with `examples/bench.py` (best of 5):
+
+| Pipeline | Steps on engine | NumPy | Engine | Speedup |
+|---|---|---|---|---|
+| Elementwise chain, 4M x 8 | 13 of 13 | 179 ms | 47 ms | 3.8x |
+| Row reductions, 4M x 8 | 6 of 6 | 111 ms | 28 ms | 3.9x |
+| Rolling z-score, 1M x 8 | 7 of 7 | 261 ms | 70 ms | 3.7x |
+| Rolling z-score, live, 20k frames x 8 | 7 of 7 | 543 ms | 161 ms | 3.4x |
+| `where` between two chains, 4M x 8 | 17 of 19 | 279 ms | 94 ms | 3.0x |
+| Lifted `np.sort` between two chains, 200k x 8 | 15 of 16 | 180 ms | 177 ms | 1.0x |
+| The same, live, 20k frames x 8 | 15 of 16 | 638 ms | 414 ms | 1.5x |
+| One multiplication, 4M x 8, forced onto the engine | 1 of 1 | 8 ms | 19 ms | 0.4x |
+
+What the last four rows show:
+
+- **A cheap NumPy step between engine stretches costs little.** The `where`
+  pipeline keeps most of the speedup.
+- **`lift` with a Python function gains nothing on stored data.** The function
+  is called once per cell in Python, and that call dominates the run however
+  fast the steps around it are. The engine does not speed up `lift` itself.
+- **A single step is slower on the engine** than on NumPy, which is why short
+  stretches are not moved.
 
 ## API
 
@@ -109,6 +147,7 @@ Measured on a 10-core Apple Silicon laptop with `examples/bench.py` (best of 5):
 | `.take(n)`, `.skip(n)`, `x[:, i]` | Cut the stream axis; index inside frames |
 | `.collect()`, `.to_numpy()`, `iter(x)`, `.chunks()` | Get data out |
 | `nd.use_engine(path)`, `nd.engine_info()` | Switch the Rust engine on or off |
+| `nd.explain(x)` | Report which steps run on the engine and why the others do not |
 
 ## Limits
 
