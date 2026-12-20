@@ -1,0 +1,28 @@
+{
+  "name": "ndstream",
+  "version": "0.2.0",
+  "description": "N-dimensional arrays whose first axis may never end: write numeric logic once, run it on history or a live feed.",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "example": "bun run examples/anomaly.ts"
+  },
+  "keywords": ["array", "stream", "reactive", "rank-polymorphism", "time-series"],
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "rxjs": "^7.8.2",
+    "typescript": "^7.1.2"
+  }
+}
