@@ -1,0 +1,172 @@
+"""The same behaviour, with pipelines running on the Rust engine.
+
+Skipped unless the engine library is built. It is looked for at
+``NDSTREAM_ENGINE``, then at ``../ndstream-rs/target/release``.
+"""
+
+import os
+import pathlib
+import sys
+import unittest
+
+import numpy as np
+
+import ndstream as nd
+from ndstream import _engine
+
+import test_ndstream as base
+
+
+def _library() -> str | None:
+    named = os.environ.get("NDSTREAM_ENGINE")
+    if named:
+        return named
+    ext = {"darwin": "dylib", "win32": "dll"}.get(sys.platform, "so")
+    prefix = "" if sys.platform == "win32" else "lib"
+    guess = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "ndstream-rs"
+        / "target"
+        / "release"
+        / f"{prefix}ndstream.{ext}"
+    )
+    return str(guess) if guess.exists() else None
+
+
+def setUpModule():
+    path = _library()
+    if path is None:
+        raise unittest.SkipTest("engine library not built (cargo build --release in ndstream-rs)")
+    nd.use_engine(path)
+
+
+def tearDownModule():
+    nd.use_engine(False)
+
+
+# Every behaviour test again, this time with the engine switched on.
+class BatchLiveParity(base.BatchLiveParity):
+    pass
+
+
+class ShapeChecks(base.ShapeChecks):
+    pass
+
+
+class Unbounded(base.Unbounded):
+    pass
+
+
+class Elementwise(base.Elementwise):
+    pass
+
+
+class Lift(base.Lift):
+    pass
+
+
+class StreamAxis(base.StreamAxis):
+    pass
+
+
+class Engine(unittest.TestCase):
+    def runs(self, fn):
+        before = _engine.stats["runs"]
+        result = fn()
+        return result, _engine.stats["runs"] - before
+
+    def test_engine_reports_itself(self):
+        info = nd.engine_info()
+        self.assertTrue(os.path.exists(info["path"]))
+        self.assertGreaterEqual(info["threads"], 1)
+
+    def test_supported_pipelines_run_on_the_engine(self):
+        data = np.random.default_rng(0).normal(size=(200, 3))
+        z = base.zscore(nd.array(data))
+        out, runs = self.runs(z.to_numpy)
+        self.assertEqual(runs, 1)
+
+        nd.use_engine(False)
+        try:
+            expect = base.zscore(nd.array(data)).to_numpy()
+        finally:
+            nd.use_engine(_library())
+        np.testing.assert_allclose(out, expect, rtol=1e-12, atol=1e-12)
+
+    def test_elementwise_chains_are_fused(self):
+        x = nd.spec(cell_shape=(3,))
+        y = nd.sqrt(abs(-(x * 2 + 1) / 3)) ** 2
+        self.assertEqual(_engine.fused_ops(y), 7)
+
+    def test_unsupported_operations_fall_back_to_numpy(self):
+        data = np.random.default_rng(1).normal(size=(6, 4, 3))
+        norm = nd.lift(np.linalg.norm, rank=1)(nd.array(data) * 2)
+        out, runs = self.runs(norm.to_numpy)
+        self.assertEqual(runs, 0)
+        np.testing.assert_allclose(out, np.linalg.norm(data * 2, axis=-1))
+
+        # Slices inside a frame are not an engine operation.
+        sliced, runs = self.runs((nd.array(data)[:, 1:3, 0] + 1).to_numpy)
+        self.assertEqual(runs, 0)
+        np.testing.assert_allclose(sliced, data[:, 1:3, 0] + 1)
+
+        # Integer data keeps integer semantics, so it stays off the engine.
+        ints, runs = self.runs((nd.array(np.arange(6)) // 4).to_numpy)
+        self.assertEqual(runs, 0)
+        self.assertEqual(ints.dtype.kind, "i")
+        np.testing.assert_array_equal(ints, [0, 0, 0, 0, 1, 1])
+
+    def test_every_engine_operation_matches_numpy(self):
+        rng = np.random.default_rng(2)
+        a = rng.normal(size=(64, 4, 3))
+        b = rng.uniform(0.5, 2.0, size=(64, 4, 3))
+        row = rng.normal(size=(64, 3))
+        cases = {
+            "arithmetic": lambda x, y, r: (x + y) * 2 - y / x + 1 / y - (3 - x) ** 2,
+            "powers": lambda x, y, r: y ** x + y ** 0.5 + 2.0 ** x,
+            "functions": lambda x, y, r: nd.sqrt(y) + nd.exp(x) - nd.log(y) + abs(x) + -x,
+            "min/max": lambda x, y, r: nd.minimum(x, y) + nd.maximum(x, 0.25),
+            "broadcast": lambda x, y, r: x * r + r,
+            "reduce": lambda x, y, r: x.sum(axis=2) + x.mean(axis=-1) - x.std(axis=2)
+            + x.var(axis=2) + x.min(axis=2) * x.max(axis=2),
+            "outer axis": lambda x, y, r: x.sum(axis=1) + r,
+            "index": lambda x, y, r: x[:, 1] + x[:, -1] - x[:, :, 2].sum(axis=1) + r,
+            "window": lambda x, y, r: r.window(5, 2).mean(axis=1) - r.window(5, 2)[:, -1],
+            "cut": lambda x, y, r: r.skip(7).take(20).cumsum(),
+        }
+        for name, expr in cases.items():
+            with self.subTest(name):
+                args = (nd.array(a), nd.array(b), nd.array(row))
+                nd.use_engine(False)
+                try:
+                    expect = expr(*args).to_numpy()
+                finally:
+                    nd.use_engine(_library())
+                got, runs = self.runs(expr(*args).to_numpy)
+                np.testing.assert_allclose(got, expect, rtol=1e-12, atol=1e-12)
+                self.assertEqual(runs, 1, "expected this pipeline to run on the engine")
+
+    def test_nan_handling_matches_numpy(self):
+        x = nd.array(np.array([[1.0, np.nan, 3.0], [4.0, 5.0, 6.0]]))
+        self.assertTrue(np.isnan(x.min(axis=1).to_numpy()[0]))
+        self.assertEqual(x.max(axis=1).to_numpy()[1], 6.0)
+        self.assertTrue(np.isnan(nd.maximum(x, 2.0).to_numpy()[0, 1]))
+
+    def test_large_inputs_cross_the_parallel_threshold(self):
+        data = np.random.default_rng(3).normal(size=(60_000, 8))
+        got, runs = self.runs(lambda: ((nd.array(data) * 3 + 1).sum(axis=1)).to_numpy())
+        self.assertEqual(runs, 1)
+        np.testing.assert_allclose(got, (data * 3 + 1).sum(axis=1), rtol=1e-12)
+
+    def test_a_failing_source_raises_the_original_error(self):
+        def frames():
+            yield [1.0, 2.0, 3.0]
+            raise KeyError("sensor went away")
+
+        s = nd.stream(frames, cell_shape=(3,)) * 2
+        with self.assertRaisesRegex(KeyError, "sensor went away"):
+            s.take(5).to_numpy()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,16 +11,29 @@ array is one big chunk; a live feed is many small ones. Every operation is
 written against chunks, so the same code path serves both.
 
 Shapes are checked when an expression is *built*, before any data is pulled.
+
+Backends
+--------
+Chunks can be NumPy arrays or arrays of any library that follows the Python
+array API standard (JAX, CuPy, ...). Operations go through the array's own
+namespace, so data stays in the library, and on the device, it came from.
+
+A float64 NumPy pipeline built only from operations the Rust engine knows also
+carries a *plan*; when the engine is loaded such a pipeline runs there instead
+(see ``_engine``).
 """
 
 from __future__ import annotations
 
 import itertools
 import math
+import operator
 from typing import Any, Callable, Iterable, Iterator, Sequence, Union
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
+
+from . import _engine
 
 __all__ = [
     "UNBOUNDED",
@@ -66,10 +79,37 @@ def _fmt(shape: Sequence[Any]) -> str:
     return f"({inner},)" if len(shape) == 1 else f"({inner})"
 
 
+def _namespace(x: Any) -> Any:
+    """The array-API namespace an array belongs to; NumPy for anything else."""
+    get = getattr(x, "__array_namespace__", None)
+    return get() if get is not None else np
+
+
+def _rows(a: Any, index: Any) -> Any:
+    """Index the stream axis only. The array API wants every axis accounted for."""
+    return a[index, ...]
+
+
+def _is_float64(xp: Any, dtype: Any) -> bool:
+    return xp is np and dtype == np.float64
+
+
+def _dtype(xp: Any, dtype: Any) -> Any:
+    if xp is np:
+        return np.dtype(dtype)
+    return {float: xp.float64, int: xp.int64, bool: xp.bool}.get(dtype, dtype)
+
+
+# Operation codes shared with the Rust engine (see ndstream-rs/src/ffi.rs).
+_UNARY = {"neg": 0, "abs": 1, "sqrt": 2, "exp": 3, "log": 4}
+_BINARY = {"add": 0, "sub": 1, "mul": 2, "truediv": 3, "pow": 4, "minimum": 5, "maximum": 6}
+_REDUCE = {"sum": 0, "mean": 1, "std": 2, "var": 3, "min": 4, "max": 5}
+
+
 class NdStream:
     """An N-dimensional array whose first axis is a bounded or unbounded stream."""
 
-    __slots__ = ("length", "cell_shape", "dtype", "_parents", "_make", "_label")
+    __slots__ = ("length", "cell_shape", "dtype", "xp", "_parents", "_make", "_label", "_plan")
     __array_ufunc__ = None  # make `ndarray <op> NdStream` defer to NdStream
     __hash__ = object.__hash__
 
@@ -79,15 +119,19 @@ class NdStream:
         cell_shape: Sequence[int],
         dtype: Any,
         parents: Sequence["NdStream"],
-        make: Callable[[list[Iterator[np.ndarray]]], Iterator[np.ndarray]],
+        make: Callable[[list[Iterator[Any]]], Iterator[Any]],
         label: str,
+        xp: Any = None,
+        plan: tuple | None = None,
     ) -> None:
         self.length = length
         self.cell_shape = tuple(int(d) for d in cell_shape)
-        self.dtype = np.dtype(dtype)
+        self.dtype = dtype
         self._parents = tuple(parents)
         self._make = make
         self._label = label
+        self.xp = xp if xp is not None else (parents[0].xp if parents else np)
+        self._plan = plan
 
     # ------------------------------------------------------------------ shape
 
@@ -114,19 +158,29 @@ class NdStream:
     def __bool__(self) -> bool:
         raise TypeError("the truth value of an NdStream is ambiguous")
 
+    def _derive(self, length, cell_shape, dtype, make, label, plan=None) -> "NdStream":
+        """A node computed from this one alone."""
+        if plan is not None and not (self._plan is not None and _is_float64(self.xp, dtype)):
+            plan = None
+        return NdStream(length, cell_shape, dtype, [self], make, label, self.xp, plan)
+
+    def _ones(self, *lead: int) -> Any:
+        return self.xp.ones((*lead, *self.cell_shape), dtype=self.dtype)
+
     # ------------------------------------------------------------- evaluation
 
-    def chunks(self) -> Iterator[np.ndarray]:
+    def chunks(self) -> Iterator[Any]:
         """Iterate over chunks of shape ``(k, *cell_shape)`` as data arrives."""
         return _run(self)
 
-    def __iter__(self) -> Iterator[np.ndarray]:
+    def __iter__(self) -> Iterator[Any]:
         """Iterate over frames, each of shape ``cell_shape``."""
         for chunk in _run(self):
-            yield from chunk
+            for i in range(chunk.shape[0]):
+                yield _rows(chunk, i)
 
-    def to_numpy(self) -> np.ndarray:
-        """Collect a bounded stream into one array."""
+    def collect(self) -> Any:
+        """Collect a bounded stream into one array of its own backend."""
         if not self.bounded:
             raise UnboundedError(
                 f"cannot collect a stream of shape {_fmt(self.shape)}; "
@@ -134,8 +188,12 @@ class NdStream:
             )
         parts = list(_run(self))
         if not parts:
-            return np.empty((0, *self.cell_shape), self.dtype)
-        return np.concatenate(parts, axis=0)
+            return self.xp.zeros((0, *self.cell_shape), dtype=self.dtype)
+        return parts[0] if len(parts) == 1 else _namespace(parts[0]).concat(parts, axis=0)
+
+    def to_numpy(self) -> np.ndarray:
+        """Collect a bounded stream into one NumPy array."""
+        return np.asarray(self.collect())
 
     # --------------------------------------------------------- stream-axis ops
 
@@ -150,13 +208,13 @@ class NdStream:
             if remaining == 0:
                 return
             for chunk in its[0]:
-                if len(chunk) >= remaining:
-                    yield chunk[:remaining]
+                if chunk.shape[0] >= remaining:
+                    yield _rows(chunk, slice(None, remaining))
                     return
                 yield chunk
-                remaining -= len(chunk)
+                remaining -= chunk.shape[0]
 
-        return NdStream(length, self.cell_shape, self.dtype, [self], make, "take")
+        return self._derive(length, self.cell_shape, self.dtype, make, "take", ("take", self, n))
 
     def skip(self, n: int) -> "NdStream":
         """Everything after the first ``n`` frames."""
@@ -167,13 +225,13 @@ class NdStream:
         def make(its):
             remaining = n
             for chunk in its[0]:
-                if remaining >= len(chunk):
-                    remaining -= len(chunk)
+                if remaining >= chunk.shape[0]:
+                    remaining -= chunk.shape[0]
                     continue
-                yield chunk[remaining:]
+                yield _rows(chunk, slice(remaining, None))
                 remaining = 0
 
-        return NdStream(length, self.cell_shape, self.dtype, [self], make, "skip")
+        return self._derive(length, self.cell_shape, self.dtype, make, "skip", ("skip", self, n))
 
     def window(self, size: int, step: int = 1) -> "NdStream":
         """Sliding windows over the stream axis.
@@ -192,69 +250,83 @@ class NdStream:
             length: Length = (self.length - size) // step + 1
         else:
             length = UNBOUNDED
+        cell = self.cell_shape
+
+        def windows(buf: Any) -> Any:
+            if isinstance(buf, np.ndarray):
+                view = sliding_window_view(buf, size, axis=0)
+                return np.ascontiguousarray(np.moveaxis(view, -1, 1)[::step])
+            xp = _namespace(buf)
+            count = (buf.shape[0] - size) // step + 1
+            rows = (np.arange(count)[:, None] * step + np.arange(size)[None, :]).reshape(-1)
+            return xp.reshape(xp.take(buf, xp.asarray(rows), axis=0), (count, size, *cell))
 
         def make(its):
             buf = None
             skip = 0
             for chunk in its[0]:
                 if skip:
-                    if skip >= len(chunk):
-                        skip -= len(chunk)
+                    if skip >= chunk.shape[0]:
+                        skip -= chunk.shape[0]
                         continue
-                    chunk = chunk[skip:]
+                    chunk = _rows(chunk, slice(skip, None))
                     skip = 0
-                buf = chunk if buf is None else np.concatenate([buf, chunk])
-                if len(buf) < size:
+                buf = chunk if buf is None else _namespace(chunk).concat([buf, chunk], axis=0)
+                if buf.shape[0] < size:
                     continue
-                view = sliding_window_view(buf, size, axis=0)
-                out = np.moveaxis(view, -1, 1)[::step]
-                yield np.ascontiguousarray(out)
-                consumed = len(out) * step
-                if consumed > len(buf):
-                    skip = consumed - len(buf)
+                out = windows(buf)
+                yield out
+                consumed = out.shape[0] * step
+                if consumed > buf.shape[0]:
+                    skip = consumed - buf.shape[0]
                     buf = None
                 else:
-                    buf = buf[consumed:]
+                    buf = _rows(buf, slice(consumed, None))
 
-        return NdStream(
-            length, (size, *self.cell_shape), self.dtype, [self], make, "window"
+        return self._derive(
+            length, (size, *cell), self.dtype, make, "window", ("window", self, size, step)
         )
 
-    def scan(self, fn: Callable[[np.ndarray, np.ndarray], Any], init: Any) -> "NdStream":
+    def scan(self, fn: Callable[[Any, Any], Any], init: Any) -> "NdStream":
         """Running fold: emit ``state = fn(state, frame)`` for every frame."""
-        init_arr = np.asarray(init)
+        xp = self.xp
+        init_arr = xp.asarray(init)
         with np.errstate(all="ignore"):
-            probe = np.asarray(fn(init_arr, np.ones(self.cell_shape, self.dtype)))
-        if probe.shape != init_arr.shape:
+            probe = xp.asarray(fn(init_arr, self._ones()))
+        if tuple(probe.shape) != tuple(init_arr.shape):
             raise ShapeError(
                 f"scan: fn returned shape {_fmt(probe.shape)} but the state has "
                 f"shape {_fmt(init_arr.shape)}"
             )
-        dtype = np.result_type(init_arr.dtype, probe.dtype)
+        dtype = xp.result_type(init_arr.dtype, probe.dtype)
 
         def make(its):
-            state = init_arr.astype(dtype)
+            state = xp.astype(init_arr, dtype)
             for chunk in its[0]:
-                out = np.empty((len(chunk), *state.shape), dtype)
-                for i, frame in enumerate(chunk):
-                    state = np.asarray(fn(state, frame), dtype)
-                    out[i] = state
-                yield out
+                states = []
+                for i in range(chunk.shape[0]):
+                    state = xp.astype(xp.asarray(fn(state, _rows(chunk, i))), dtype)
+                    states.append(state)
+                yield xp.stack(states)
 
-        return NdStream(self.length, init_arr.shape, dtype, [self], make, "scan")
+        return self._derive(self.length, init_arr.shape, dtype, make, "scan")
 
     def cumsum(self) -> "NdStream":
         """Running sum along the stream axis."""
-        dtype = np.cumsum(np.ones((1, *self.cell_shape), self.dtype), axis=0).dtype
+        xp = self.xp
+        running = getattr(xp, "cumulative_sum", None) or xp.cumsum
+        dtype = running(self._ones(1), axis=0).dtype
 
         def make(its):
-            total = np.zeros(self.cell_shape, dtype)
+            total = xp.zeros(self.cell_shape, dtype=dtype)
             for chunk in its[0]:
-                out = np.cumsum(chunk, axis=0, dtype=dtype) + total
-                total = out[-1]
+                out = running(chunk, axis=0) + total
+                total = _rows(out, -1)
                 yield out
 
-        return NdStream(self.length, self.cell_shape, dtype, [self], make, "cumsum")
+        return self._derive(
+            self.length, self.cell_shape, dtype, make, "cumsum", ("cumsum", self)
+        )
 
     # --------------------------------------------------------------- cell ops
 
@@ -267,18 +339,34 @@ class NdStream:
                 "the first index addresses the stream axis and must be ':'; "
                 "use .take(n) or .skip(n) to cut the stream"
             )
+        full = key
+        if len(key) < self.rank and not any(k is Ellipsis for k in key):
+            full = (*key, Ellipsis)
         try:
-            probe = np.ones((1, *self.cell_shape), self.dtype)[key]
+            probe = self._ones(1)[full]
         except IndexError as exc:
-            raise ShapeError(f"index {key!r} does not fit shape {_fmt(self.shape)}: {exc}") from None
+            raise ShapeError(
+                f"index {key!r} does not fit shape {_fmt(self.shape)}: {exc}"
+            ) from None
+
+        plan = None
+        axis = len(key) - 1
+        if (
+            1 <= axis < self.rank
+            and isinstance(key[-1], int)
+            and not isinstance(key[-1], bool)
+            and all(isinstance(k, slice) and k == slice(None) for k in key[:-1])
+        ):
+            plan = ("index", self, axis, key[-1] % self.cell_shape[axis - 1])
 
         def make(its):
             for chunk in its[0]:
-                yield chunk[key]
+                yield chunk[full]
 
-        return NdStream(self.length, probe.shape[1:], self.dtype, [self], make, "getitem")
+        return self._derive(self.length, probe.shape[1:], self.dtype, make, "getitem", plan)
 
-    def _reduce(self, label: str, npfn: Callable[..., Any], axis: Any) -> Any:
+    def _reduce(self, label: str, axis: Any) -> Any:
+        fn = getattr(self.xp, label)
         axes = _normalize_axes(label, axis, self.shape)
         if 0 in axes:
             if not self.bounded:
@@ -286,54 +374,65 @@ class NdStream:
                     f"{label}: axis 0 of shape {_fmt(self.shape)} never ends; reduce a "
                     f"window instead (.window(n).{label}(axis=1)) or use .scan()"
                 )
-            return npfn(self.to_numpy(), axis=axes)
-        probe = npfn(np.ones((1, *self.cell_shape), self.dtype), axis=axes)
+            return fn(self.collect(), axis=axes)
+        probe = fn(self._ones(1), axis=axes)
 
         def make(its):
             for chunk in its[0]:
-                yield npfn(chunk, axis=axes)
+                yield fn(chunk, axis=axes)
 
-        return NdStream(self.length, probe.shape[1:], probe.dtype, [self], make, label)
+        plan = ("reduce", _REDUCE[label], self, axes[0]) if len(axes) == 1 else None
+        return self._derive(self.length, probe.shape[1:], probe.dtype, make, label, plan)
 
     def sum(self, axis: Any) -> Any:
-        return self._reduce("sum", np.sum, axis)
+        return self._reduce("sum", axis)
 
     def mean(self, axis: Any) -> Any:
-        return self._reduce("mean", np.mean, axis)
+        return self._reduce("mean", axis)
 
     def std(self, axis: Any) -> Any:
-        return self._reduce("std", np.std, axis)
+        return self._reduce("std", axis)
 
     def var(self, axis: Any) -> Any:
-        return self._reduce("var", np.var, axis)
+        return self._reduce("var", axis)
 
     def min(self, axis: Any) -> Any:
-        return self._reduce("min", np.min, axis)
+        return self._reduce("min", axis)
 
     def max(self, axis: Any) -> Any:
-        return self._reduce("max", np.max, axis)
+        return self._reduce("max", axis)
 
     def __neg__(self) -> "NdStream":
-        return _elementwise("neg", np.negative, self)
+        return _elementwise("neg", operator.neg, self)
 
     def __abs__(self) -> "NdStream":
-        return _elementwise("abs", np.abs, self)
+        return _elementwise("abs", self.xp.abs, self)
 
 
 # --------------------------------------------------------------------- sources
 
 
 def array(data: Any, dtype: Any = None) -> NdStream:
-    """A bounded stream over stored data. Axis 0 is the stream axis."""
-    arr = np.asarray(data, dtype=dtype)
+    """A bounded stream over stored data. Axis 0 is the stream axis.
+
+    ``data`` may be a NumPy array, anything NumPy can convert, or an array of
+    another array-API library (JAX, CuPy, ...), which is then used as is.
+    """
+    if hasattr(data, "__array_namespace__"):
+        xp = data.__array_namespace__()
+        arr = data if dtype is None else xp.astype(data, _dtype(xp, dtype))
+    else:
+        xp = np
+        arr = np.asarray(data, dtype=dtype)
     if arr.ndim == 0:
         raise ShapeError("array() needs at least one axis; axis 0 is the stream axis")
 
     def make(_):
-        if len(arr):
+        if arr.shape[0]:
             yield arr
 
-    return NdStream(arr.shape[0], arr.shape[1:], arr.dtype, [], make, "array")
+    plan = ("source",) if _is_float64(xp, arr.dtype) else None
+    return NdStream(arr.shape[0], arr.shape[1:], arr.dtype, [], make, "array", xp, plan)
 
 
 def stream(
@@ -341,45 +440,58 @@ def stream(
     cell_shape: Sequence[int] = (),
     dtype: Any = float,
     length: Length = UNBOUNDED,
+    xp: Any = np,
 ) -> NdStream:
     """A stream fed one frame at a time.
 
     ``source`` is an iterable of frames, or a zero-argument callable returning
     one. A plain iterator can be consumed only once; pass a callable if the
-    stream should be re-runnable.
+    stream should be re-runnable. ``xp`` is the array namespace frames are
+    converted into (``numpy`` by default; ``jax.numpy`` and others work).
     """
     cell = tuple(int(d) for d in cell_shape)
-    dt = np.dtype(dtype)
+    dt = _dtype(xp, dtype)
 
     def make(_):
         frames = source() if callable(source) else source
         for frame in frames:
-            arr = np.asarray(frame, dtype=dt)
-            if arr.shape != cell:
+            arr = xp.asarray(frame, dtype=dt)
+            if tuple(arr.shape) != cell:
                 raise ShapeError(
                     f"stream: got a frame of shape {_fmt(arr.shape)}, "
                     f"declared cell shape is {_fmt(cell)}"
                 )
-            yield arr[None]
+            yield xp.expand_dims(arr, axis=0)
 
-    return NdStream(length, cell, dt, [], make, "stream")
+    plan = ("source",) if _is_float64(xp, dt) else None
+    return NdStream(length, cell, dt, [], make, "stream", xp, plan)
 
 
-def spec(cell_shape: Sequence[int] = (), dtype: Any = float, length: Length = UNBOUNDED) -> NdStream:
+def spec(
+    cell_shape: Sequence[int] = (),
+    dtype: Any = float,
+    length: Length = UNBOUNDED,
+    xp: Any = np,
+) -> NdStream:
     """A stream with a shape and no data, for checking a pipeline before it runs."""
 
     def make(_):
         raise RuntimeError("a spec() stream carries no data; it exists only for shape checks")
         yield  # pragma: no cover
 
-    return NdStream(length, cell_shape, dtype, [], make, "spec")
+    dt = _dtype(xp, dtype)
+    plan = ("source",) if _is_float64(xp, dt) else None
+    return NdStream(length, cell_shape, dt, [], make, "spec", xp, plan)
 
 
 # ------------------------------------------------------------------ evaluation
 
 
-def _run(root: NdStream) -> Iterator[np.ndarray]:
+def _run(root: NdStream) -> Iterator[Any]:
     """Build one iterator for ``root``, sharing nodes that are used more than once."""
+    if root._plan is not None and _engine.enabled():
+        return _engine.run(root)
+
     consumers: dict[int, int] = {}
 
     def count(node: NdStream) -> None:
@@ -389,9 +501,9 @@ def _run(root: NdStream) -> Iterator[np.ndarray]:
                 count(parent)
 
     count(root)
-    pool: dict[int, list[Iterator[np.ndarray]]] = {}
+    pool: dict[int, list[Iterator[Any]]] = {}
 
-    def get(node: NdStream) -> Iterator[np.ndarray]:
+    def get(node: NdStream) -> Iterator[Any]:
         if id(node) not in pool:
             it = node._make([get(p) for p in node._parents])
             n = consumers[id(node)]
@@ -401,7 +513,7 @@ def _run(root: NdStream) -> Iterator[np.ndarray]:
     return get(root)
 
 
-def _aligned(its: list[Iterator[np.ndarray]]) -> Iterator[tuple]:
+def _aligned(its: list[Iterator[Any]]) -> Iterator[tuple]:
     """Yield tuples of chunks cut to equal length along the stream axis."""
     if len(its) == 1:
         for chunk in its[0]:
@@ -410,14 +522,14 @@ def _aligned(its: list[Iterator[np.ndarray]]) -> Iterator[tuple]:
     bufs: list[Any] = [None] * len(its)
     while True:
         for i, it in enumerate(its):
-            while bufs[i] is None or len(bufs[i]) == 0:
+            while bufs[i] is None or bufs[i].shape[0] == 0:
                 try:
                     bufs[i] = next(it)
                 except StopIteration:
                     return
-        k = min(len(b) for b in bufs)
-        yield tuple(b[:k] for b in bufs)
-        bufs = [b[k:] for b in bufs]
+        k = min(b.shape[0] for b in bufs)
+        yield tuple(_rows(b, slice(None, k)) for b in bufs)
+        bufs = [_rows(b, slice(k, None)) for b in bufs]
 
 
 def _agree_length(label: str, streams: Sequence[NdStream]) -> Length:
@@ -426,6 +538,13 @@ def _agree_length(label: str, streams: Sequence[NdStream]) -> Length:
         shapes = " and ".join(_fmt(s.shape) for s in streams)
         raise ShapeError(f"{label}: stream axes have different lengths: {shapes}")
     return bounded.pop() if bounded else UNBOUNDED
+
+
+def _agree_backend(label: str, streams: Sequence[NdStream]) -> Any:
+    xp = streams[0].xp
+    if any(s.xp is not xp for s in streams):
+        raise TypeError(f"{label}: streams come from different array libraries")
+    return xp
 
 
 def _normalize_axes(label: str, axis: Any, shape: Sequence[Any]) -> tuple:
@@ -448,47 +567,93 @@ def _broadcast(label: str, what: str, shapes: Sequence[tuple]) -> tuple:
         raise ShapeError(f"{label}: {what} {listed} do not broadcast") from None
 
 
+_PY_SCALARS = (bool, int, float, complex)
+
+
+def _operands(xp: Any, args: Sequence[Any]) -> list:
+    """Streams and Python scalars pass through; other constants become arrays."""
+    return [
+        a if isinstance(a, (NdStream, *_PY_SCALARS)) else xp.asarray(a)
+        for a in args
+    ]
+
+
+def _const_shape(o: Any) -> tuple:
+    return () if isinstance(o, _PY_SCALARS) else tuple(o.shape)
+
+
+def _real_scalar(o: Any) -> float | None:
+    """The value of a constant the engine can take as a plain float."""
+    if isinstance(o, (int, float)) and not isinstance(o, bool):
+        return float(o)
+    if isinstance(o, np.ndarray) and o.ndim == 0 and o.dtype.kind in "iuf":
+        return float(o)
+    return None
+
+
 # ------------------------------------------------------------------ elementwise
 
 
 def _elementwise(label: str, fn: Callable[..., Any], *args: Any) -> NdStream:
-    ops = [a if isinstance(a, NdStream) else np.asarray(a) for a in args]
-    is_stream = [isinstance(o, NdStream) for o in ops]
-    streams = [o for o in ops if isinstance(o, NdStream)]
+    streams = [a for a in args if isinstance(a, NdStream)]
     if not streams:
         raise TypeError(f"{label}: at least one argument must be an NdStream")
+    xp = _agree_backend(label, streams)
+    ops = _operands(xp, args)
+    is_stream = [isinstance(o, NdStream) for o in ops]
     length = _agree_length(label, streams)
     cell = _broadcast(
-        label, "cell shapes", [o.cell_shape if s else o.shape for o, s in zip(ops, is_stream)]
+        label,
+        "cell shapes",
+        [o.cell_shape if s else _const_shape(o) for o, s in zip(ops, is_stream)],
     )
     rank = len(cell)
 
-    def pad(chunk: np.ndarray) -> np.ndarray:
+    def pad(chunk: Any) -> Any:
         extra = rank - (chunk.ndim - 1)
         if extra:
-            return chunk.reshape(chunk.shape[:1] + (1,) * extra + chunk.shape[1:])
+            return xp.reshape(chunk, (chunk.shape[0], *(1,) * extra, *chunk.shape[1:]))
         return chunk
 
-    def run(chunks: Sequence[np.ndarray]) -> np.ndarray:
+    def run(chunks: Sequence[Any]) -> Any:
         it = iter(chunks)
-        return np.asarray(fn(*[pad(next(it)) if s else o for o, s in zip(ops, is_stream)]))
+        return fn(*[pad(next(it)) if s else o for o, s in zip(ops, is_stream)])
 
     with np.errstate(all="ignore"):
         try:
-            probe = run([np.ones((1, *s.cell_shape), s.dtype) for s in streams])
+            probe = run([s._ones(1) for s in streams])
         except Exception as exc:
             raise ShapeError(f"{label}: cannot be applied to these operands: {exc}") from exc
-    if probe.shape != (1, *cell):
+    if tuple(probe.shape) != (1, *cell):
         raise ShapeError(
             f"{label}: expected the function to keep cell shape {_fmt(cell)}, "
-            f"got {_fmt(probe.shape[1:])}; use lift() for functions that change shape"
+            f"got {_fmt(tuple(probe.shape)[1:])}; use lift() for functions that change shape"
         )
 
     def make(its):
         for chunks in _aligned(its):
             yield run(chunks)
 
-    return NdStream(length, cell, probe.dtype, streams, make, label)
+    plan = _elementwise_plan(label, ops, is_stream, xp, probe.dtype)
+    return NdStream(length, cell, probe.dtype, streams, make, label, xp, plan)
+
+
+def _elementwise_plan(label, ops, is_stream, xp, dtype) -> tuple | None:
+    streams = [o for o, s in zip(ops, is_stream) if s]
+    if not _is_float64(xp, dtype) or any(
+        s._plan is None or not _is_float64(xp, s.dtype) for s in streams
+    ):
+        return None
+    if label in _UNARY and len(ops) == 1:
+        return ("unary", _UNARY[label], ops[0])
+    if label in _BINARY and len(ops) == 2:
+        a, b = ops
+        if all(is_stream):
+            return ("binary", _BINARY[label], a, b)
+        scalar = _real_scalar(b if is_stream[0] else a)
+        if scalar is not None:
+            return ("scalar", _BINARY[label], streams[0], scalar, 0 if is_stream[0] else 1)
+    return None
 
 
 def apply(fn: Callable[..., Any], *args: Any) -> NdStream:
@@ -496,15 +661,38 @@ def apply(fn: Callable[..., Any], *args: Any) -> NdStream:
     return _elementwise(getattr(fn, "__name__", "apply"), fn, *args)
 
 
+def _namespace_function(name: str, attr: str | None = None) -> Callable[..., NdStream]:
+    """An elementwise function looked up in the streams' own array namespace."""
+
+    def wrapped(*args: Any) -> NdStream:
+        streams = [a for a in args if isinstance(a, NdStream)]
+        if not streams:
+            raise TypeError(f"{name}: at least one argument must be an NdStream")
+        return _elementwise(name, getattr(streams[0].xp, attr or name), *args)
+
+    wrapped.__name__ = name
+    wrapped.__doc__ = f"Elementwise ``{name}`` over streams and constants."
+    return wrapped
+
+
+sqrt = _namespace_function("sqrt")
+exp = _namespace_function("exp")
+log = _namespace_function("log")
+absolute = _namespace_function("abs")
+minimum = _namespace_function("minimum")
+maximum = _namespace_function("maximum")
+where = _namespace_function("where")
+
+
 def _install_operators() -> None:
     binary = {
-        "add": np.add,
-        "sub": np.subtract,
-        "mul": np.multiply,
-        "truediv": np.true_divide,
-        "floordiv": np.floor_divide,
-        "mod": np.mod,
-        "pow": np.power,
+        "add": operator.add,
+        "sub": operator.sub,
+        "mul": operator.mul,
+        "truediv": operator.truediv,
+        "floordiv": operator.floordiv,
+        "mod": operator.mod,
+        "pow": operator.pow,
     }
     for name, fn in binary.items():
         def op(self, other, _fn=fn, _name=name):
@@ -516,16 +704,8 @@ def _install_operators() -> None:
         setattr(NdStream, f"__{name}__", op)
         setattr(NdStream, f"__r{name}__", rop)
 
-    compare = {
-        "lt": np.less,
-        "le": np.less_equal,
-        "gt": np.greater,
-        "ge": np.greater_equal,
-        "eq": np.equal,
-        "ne": np.not_equal,
-    }
-    for name, fn in compare.items():
-        def cmp(self, other, _fn=fn, _name=name):
+    for name in ("lt", "le", "gt", "ge", "eq", "ne"):
+        def cmp(self, other, _fn=getattr(operator, name), _name=name):
             return _elementwise(_name, _fn, self, other)
 
         setattr(NdStream, f"__{name}__", cmp)
@@ -565,18 +745,19 @@ def lift(
     label = f"lift({getattr(fn, '__name__', 'fn')})"
 
     def lifted(*args: Any) -> NdStream:
-        ops = [a if isinstance(a, NdStream) else np.asarray(a) for a in args]
-        is_stream = [isinstance(o, NdStream) for o in ops]
-        streams = [o for o in ops if isinstance(o, NdStream)]
+        streams = [a for a in args if isinstance(a, NdStream)]
         if not streams:
             raise TypeError(f"{label}: at least one argument must be an NdStream")
+        xp = _agree_backend(label, streams)
+        ops = [a if isinstance(a, NdStream) else xp.asarray(a) for a in args]
+        is_stream = [isinstance(o, NdStream) for o in ops]
         ranks = (rank,) * len(ops) if isinstance(rank, int) else tuple(rank)
         if len(ranks) != len(ops):
             raise TypeError(f"{label}: {len(ranks)} ranks given for {len(ops)} arguments")
 
         frames, cells = [], []
         for i, (o, s, r) in enumerate(zip(ops, is_stream, ranks)):
-            inner = o.cell_shape if s else o.shape
+            inner = o.cell_shape if s else tuple(o.shape)
             if r > len(inner):
                 hint = (
                     "; the stream axis cannot be part of a cell, "
@@ -597,24 +778,25 @@ def lift(
         if out_shape is None or out_dtype is None:
             with np.errstate(all="ignore"):
                 try:
-                    probe = np.asarray(fn(*[np.ones(c, o.dtype) for c, o in zip(cells, ops)]))
+                    samples = [xp.ones(c, dtype=o.dtype) for c, o in zip(cells, ops)]
+                    probe = xp.asarray(fn(*samples))
                 except Exception as exc:
                     raise ShapeError(
                         f"{label}: could not infer the output shape from a sample call "
                         f"({exc}); pass out_shape= and out_dtype="
                     ) from exc
-            o_shape = tuple(out_shape) if out_shape is not None else probe.shape
-            o_dtype = np.dtype(out_dtype) if out_dtype is not None else probe.dtype
+            o_shape = tuple(out_shape) if out_shape is not None else tuple(probe.shape)
+            o_dtype = _dtype(xp, out_dtype) if out_dtype is not None else probe.dtype
         else:
-            o_shape, o_dtype = tuple(out_shape), np.dtype(out_dtype)
+            o_shape, o_dtype = tuple(out_shape), _dtype(xp, out_dtype)
 
-        def spread(x: np.ndarray, s: bool, fr: tuple, cell: tuple, k: int) -> np.ndarray:
+        def spread(x: Any, s: bool, fr: tuple, cell: tuple, k: int) -> Any:
             lead = (k,) if s else (1,)
-            x = x.reshape(lead + (1,) * (len(frame) - len(fr)) + fr + cell)
-            return np.broadcast_to(x, (k, *frame, *cell))
+            x = xp.reshape(x, (*lead, *(1,) * (len(frame) - len(fr)), *fr, *cell))
+            return xp.broadcast_to(x, (k, *frame, *cell))
 
-        def run(chunks: Sequence[np.ndarray]) -> np.ndarray:
-            k = len(chunks[0])
+        def run(chunks: Sequence[Any]) -> Any:
+            k = chunks[0].shape[0]
             it = iter(chunks)
             arrs = [
                 spread(next(it) if s else o, s, fr, cell, k)
@@ -622,25 +804,30 @@ def lift(
             ]
             expect = (k, *frame, *o_shape)
             if vectorized:
-                out = np.asarray(fn(*arrs))
-                if out.shape != expect:
+                out = xp.asarray(fn(*arrs))
+                if tuple(out.shape) != expect:
                     raise ShapeError(
                         f"{label}: vectorized fn returned shape {_fmt(out.shape)}, "
                         f"expected {_fmt(expect)}"
                     )
                 return out
             n = k * math.prod(frame)
-            flats = [a.reshape((n, *cell)) for a, cell in zip(arrs, cells)]
-            out = np.empty((n, *o_shape), o_dtype)
-            for j in range(n):
-                out[j] = fn(*[f[j] for f in flats])
-            return out.reshape(expect)
+            flats = [xp.reshape(a, (n, *cell)) for a, cell in zip(arrs, cells)]
+            if xp is np:
+                out = np.empty((n, *o_shape), o_dtype)
+                for j in range(n):
+                    out[j] = fn(*[_rows(f, j) for f in flats])
+            else:
+                out = xp.stack(
+                    [xp.astype(xp.asarray(fn(*[_rows(f, j) for f in flats])), o_dtype) for j in range(n)]
+                )
+            return xp.reshape(out, expect)
 
         def make(its):
             for chunks in _aligned(its):
                 yield run(chunks)
 
-        return NdStream(length, (*frame, *o_shape), o_dtype, streams, make, label)
+        return NdStream(length, (*frame, *o_shape), o_dtype, streams, make, label, xp)
 
     lifted.__name__ = getattr(fn, "__name__", "lifted")
     lifted.__doc__ = fn.__doc__
