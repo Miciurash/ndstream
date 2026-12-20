@@ -4,7 +4,7 @@ N-dimensional arrays whose first axis may never end. Write numeric logic once
 and run it on stored history or on a live feed, with shape errors caught before
 any data flows.
 
-Status: early prototype (0.3.0). Not published to PyPI. No license chosen yet.
+Status: early prototype (0.4.0). Not published to PyPI. No license chosen yet.
 
 ## The idea
 
@@ -39,6 +39,44 @@ zscore(nd.spec(cell_shape=(3,))) * np.ones(4)   # ShapeError, before any data
 ```
 
 Run the full version with `PYTHONPATH=src python3 examples/anomaly.py`.
+
+## Live market data
+
+`examples/live_btc.py` runs one feature function on Coinbase's public trade
+feed for BTC, ETH and SOL, saves the trades, then runs the same function on
+the recording and checks the results against a separate NumPy implementation.
+
+```bash
+pip install websockets
+PYTHONPATH=src python3 examples/live_btc.py --seconds 180 --record trades.jsonl
+PYTHONPATH=src python3 examples/live_btc.py --replay examples/data/coinbase_trades.jsonl
+```
+
+`nd.bars` turns irregular trades into one frame per fixed interval, using the
+time carried in each trade and never the clock, so a recording replays to the
+same frames the live feed produced:
+
+```python
+ticks = ((time, symbol_index, price, size) for ...)          # any iterable
+x = nd.stream(nd.bars(ticks, every=1.0, symbols=3), cell_shape=(3, 7))
+close = x[:, :, 3]                                           # see nd.BAR_FIELDS
+```
+
+One run on 2026-12-20 (200 s, 2,060 trades, 198 one-second bars, 168 signal
+frames of 5 signals x 3 assets, recorded in `examples/data`):
+
+| Compared | Result |
+|---|---|
+| Live feed vs the recording replayed frame by frame | identical |
+| Frame by frame vs one stored array | identical |
+| Rust engine vs NumPy | identical |
+| ndstream vs hand-written NumPy | identical |
+
+Compute time per frame on replay was 39 us (median) with the engine and 87 us
+on NumPy; during the live run it was 292 us (median) and 4.3 ms (99th
+percentile). This is one short run on three liquid products. It shows the
+live and stored paths agree; it says nothing about whether the signals are
+worth trading.
 
 ## Array libraries: NumPy, JAX and others
 
@@ -139,6 +177,8 @@ What the last four rows show:
 | `nd.array(data)` | Bounded stream over stored data (NumPy, JAX, ...) |
 | `nd.stream(source, cell_shape, xp=np)` | Stream fed one frame at a time |
 | `nd.spec(cell_shape)` | Shape-only stream for checking a pipeline |
+| `nd.bars(ticks, every, symbols)` | Timestamped trades to one frame per fixed interval |
+| `nd.stack(streams)` | Join streams along a new cell axis |
 | `+ - * / ** < ==`, `nd.sqrt`, `nd.where`, `nd.apply(fn, ...)` | Elementwise, broadcasting over cells |
 | `nd.lift(fn, rank=k)` | Map a rank-`k` cell function over all outer axes |
 | `.sum/.mean/.std/.var/.min/.max(axis)` | Reduce an axis (axis 0 only if bounded) |
@@ -151,14 +191,17 @@ What the last four rows show:
 
 ## Limits
 
-- Pull-based. There is no async source yet.
+- Pull-based. There is no async source yet; the live example blocks on a
+  synchronous websocket client.
 - A source built from a plain iterator can be consumed once.
 - `lift` finds the output shape by calling the function once on ones; pass
   `out_shape=` and `out_dtype=` if that call is not safe.
 - Shapes are checked when the expression is built, not by a static type
   checker: Python's type system cannot do arithmetic on dimensions.
 - The engine is loaded from a path; it is not bundled as a wheel.
-- No handling of late or out-of-order data, and no alignment by timestamp.
+- `nd.bars` drops trades older than the bar in progress (and counts them); it
+  does not wait for or reorder late data. There is no other alignment by
+  timestamp.
 
 ## Tests
 

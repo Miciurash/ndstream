@@ -20,12 +20,14 @@ from ._core import (
     minimum,
     spec,
     sqrt,
+    stack,
     stream,
     where,
 )
+from ._time import BAR_FIELDS, bars
 from ._engine import EngineFallbackWarning, engine_info, use_engine
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "UNBOUNDED",
@@ -46,6 +48,9 @@ __all__ = [
     "where",
     "use_engine",
     "engine_info",
+    "stack",
+    "bars",
+    "BAR_FIELDS",
     "explain",
     "Explanation",
     "EngineFallbackWarning",

@@ -50,6 +50,7 @@ __all__ = [
     "lift",
     "explain",
     "Explanation",
+    "stack",
 ]
 
 
@@ -807,6 +808,31 @@ def _elementwise(label: str, fn: Callable[..., Any], *args: Any) -> NdStream:
 
     plan, why = _elementwise_plan(label, ops, is_stream, xp, probe.dtype)
     return NdStream(length, cell, probe.dtype, streams, make, label, xp, plan, why)
+
+
+def stack(streams: Sequence[NdStream]) -> NdStream:
+    """Join streams of the same cell shape along a new first cell axis.
+
+    Streams of shape ``(T, *cell)`` become one stream of shape
+    ``(T, n, *cell)``, paired frame by frame.
+    """
+    streams = list(streams)
+    if not streams or not all(isinstance(s, NdStream) for s in streams):
+        raise TypeError("stack: expected a non-empty sequence of NdStreams")
+    xp = _agree_backend("stack", streams)
+    cells = {tuple(s.cell_shape) for s in streams}
+    if len(cells) > 1:
+        shapes = " and ".join(_fmt(s.shape) for s in streams)
+        raise ShapeError(f"stack: cell shapes differ: {shapes}")
+    length = _agree_length("stack", streams)
+    dtype = xp.stack([s._ones(1) for s in streams], axis=1).dtype
+
+    def make(its):
+        for chunks in _aligned(its):
+            yield xp.stack(chunks, axis=1)
+
+    cell = (len(streams), *streams[0].cell_shape)
+    return NdStream(length, cell, dtype, streams, make, "stack", xp)
 
 
 def _elementwise_plan(label, ops, is_stream, xp, dtype) -> tuple:
