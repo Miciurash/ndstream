@@ -4,7 +4,7 @@ The engine for ndstream: N-dimensional arrays whose first axis may never end.
 Write numeric logic once and run it on stored history or on a live feed, with
 shape errors returned before any data flows.
 
-Status: early prototype (0.2.0). Not published to crates.io. No license chosen
+Status: early prototype (0.3.0). Not published to crates.io. No license chosen
 yet. No dependencies beyond `std`.
 
 ## The idea
@@ -69,6 +69,7 @@ Run the full version with `cargo run --example anomaly`.
 | `scan(state_shape, init, f)`, `cumsum()` | Running state along the stream axis |
 | `take(n)`, `skip(n)` | Cut the stream axis |
 | `collect()`, `frames()`, `chunks()` | Get data out |
+| `NdStream::run_many(&[&a, &b])` | Run several streams together; what they share is computed once |
 
 Axis numbers count from the stream axis, so the first cell axis is 1.
 
@@ -86,7 +87,8 @@ r  = nds_run(h3);
 while (nds_next(r, &data, &frames) == 1) { /* use data */ }
 ```
 
-Functions return null on failure and `nds_last_error()` gives the reason. The
+`nds_run_many` starts several outputs of one pipeline together, which is how
+Python runs part of a pipeline here and the rest on NumPy. Functions return null on failure and `nds_last_error()` gives the reason. The
 full contract is in the module documentation of `src/ffi.rs`.
 
 ## Limits

@@ -312,3 +312,35 @@ mod c_interface {
         }
     }
 }
+
+#[test]
+fn several_outputs_share_one_single_pass_source() {
+    let pulled = Arc::new(Mutex::new(0usize));
+    let log = pulled.clone();
+    let source = (0..6).map(move |i| {
+        *log.lock().unwrap() += 1;
+        vec![f64::from(i)]
+    });
+    let x = NdStream::from_frames(&[1], source).unwrap();
+    let doubled = x.mul(2.0).unwrap();
+    let squared = x.mul(&x).unwrap();
+
+    let mut runs = NdStream::run_many(&[&doubled, &squared]);
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    // Read the first output to the end before touching the second.
+    for c in runs.remove(0) {
+        a.extend_from_slice(&c.data);
+    }
+    for c in runs.remove(0) {
+        b.extend_from_slice(&c.data);
+    }
+    assert_eq!(a, vec![0., 2., 4., 6., 8., 10.]);
+    assert_eq!(b, vec![0., 1., 4., 9., 16., 25.]);
+    assert_eq!(*pulled.lock().unwrap(), 6);
+
+    // An output that is dropped stops being buffered for.
+    let y = NdStream::from_fn(&[], || (0..1000).map(|i| vec![f64::from(i)])).unwrap();
+    let mut runs = NdStream::run_many(&[&y, &y]);
+    drop(runs.remove(1));
+    assert_eq!(runs.remove(0).count(), 1000);
+}

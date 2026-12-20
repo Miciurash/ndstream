@@ -95,7 +95,8 @@ pub enum BinOp {
     Max,
 }
 
-type ChunkIter = Box<dyn Iterator<Item = Arc<Chunk>> + Send>;
+/// A running stream: chunks of frames, pulled one at a time.
+pub type ChunkIter = Box<dyn Iterator<Item = Arc<Chunk>> + Send>;
 type MakeFn = Box<dyn Fn(Vec<ChunkIter>) -> ChunkIter + Send + Sync>;
 type Fn1 = Arc<dyn Fn(f64) -> f64 + Send + Sync>;
 type Fn2 = Arc<dyn Fn(f64, f64) -> f64 + Send + Sync>;
@@ -446,7 +447,8 @@ fn eval(prog: &[Instr], inputs: &[Slice<'_>], out_cell_size: usize, start: usize
 
 struct TeeShared {
     src: ChunkIter,
-    queues: Vec<VecDeque<Arc<Chunk>>>,
+    /// One queue per consumer; `None` once that consumer has gone away.
+    queues: Vec<Option<VecDeque<Arc<Chunk>>>>,
     done: bool,
 }
 
@@ -461,7 +463,7 @@ impl Iterator for TeeHandle {
     fn next(&mut self) -> Option<Arc<Chunk>> {
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let s = &mut *guard;
-        if let Some(c) = s.queues[self.idx].pop_front() {
+        if let Some(c) = s.queues[self.idx].as_mut().and_then(VecDeque::pop_front) {
             return Some(c);
         }
         if s.done {
@@ -470,7 +472,7 @@ impl Iterator for TeeHandle {
         match s.src.next() {
             Some(c) => {
                 for (i, q) in s.queues.iter_mut().enumerate() {
-                    if i != self.idx {
+                    if let Some(q) = q.as_mut().filter(|_| i != self.idx) {
                         q.push_back(c.clone());
                     }
                 }
@@ -484,10 +486,18 @@ impl Iterator for TeeHandle {
     }
 }
 
+impl Drop for TeeHandle {
+    /// Stop buffering for a consumer that will never read again.
+    fn drop(&mut self) {
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.queues[self.idx] = None;
+    }
+}
+
 fn tee(src: ChunkIter, n: usize) -> Vec<ChunkIter> {
     let shared = Arc::new(Mutex::new(TeeShared {
         src,
-        queues: (0..n).map(|_| VecDeque::new()).collect(),
+        queues: (0..n).map(|_| Some(VecDeque::new())).collect(),
         done: false,
     }));
     (0..n)
@@ -604,9 +614,19 @@ impl NdStream {
     }
 
     fn run(&self) -> ChunkIter {
+        NdStream::run_many(&[self]).remove(0)
+    }
+
+    /// Evaluate several streams together, one iterator each. Anything they
+    /// have in common, a single-pass source included, is computed once and
+    /// shared, so the outputs see the same data.
+    pub fn run_many(streams: &[&NdStream]) -> Vec<ChunkIter> {
         let mut counts = HashMap::new();
-        count(self, &mut counts);
-        get(self, &counts, &mut HashMap::new())
+        for s in streams {
+            count(s, &mut counts);
+        }
+        let mut pool = HashMap::new();
+        streams.iter().map(|s| get(s, &counts, &mut pool)).collect()
     }
 
     /// A node with one parent whose chunks are transformed independently.

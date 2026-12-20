@@ -265,6 +265,24 @@ pub unsafe extern "C" fn nds_run(stream: *const NdStream) -> *mut Runner {
     Box::into_raw(Box::new(Runner { it, current: None }))
 }
 
+/// Start evaluating `count` streams together and write one runner per stream
+/// into `runners`. Whatever the streams share, a single-pass source included,
+/// is computed once, so every runner sees the same data. Pull from the runners
+/// in step with each other: a runner that falls behind makes the engine hold
+/// the chunks it has not read yet.
+#[no_mangle]
+pub unsafe extern "C" fn nds_run_many(
+    streams: *const *const NdStream,
+    count: usize,
+    runners: *mut *mut Runner,
+) {
+    let roots: Vec<&NdStream> =
+        std::slice::from_raw_parts(streams, count).iter().map(|s| &**s).collect();
+    for (i, it) in NdStream::run_many(&roots).into_iter().enumerate() {
+        *runners.add(i) = Box::into_raw(Box::new(Runner { it, current: None }));
+    }
+}
+
 /// Pull the next chunk. Returns 1 and sets `*data` and `*frames`, 0 at the end
 /// of the stream, or -1 on failure. `*data` stays valid until the next call on
 /// this runner or until the runner is freed.
