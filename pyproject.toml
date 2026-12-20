@@ -1,0 +1,15 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ndstream"
+version = "0.1.0"
+description = "N-dimensional arrays whose first axis may never end: write numeric logic once, run it on history or a live feed."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+keywords = ["array", "stream", "numpy", "rank-polymorphism", "time-series"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ndstream"]
